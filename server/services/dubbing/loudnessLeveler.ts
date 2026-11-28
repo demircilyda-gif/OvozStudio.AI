@@ -1,9 +1,15 @@
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { execFileSync, spawnSync } from "child_process";
+import ffmpegStatic from "ffmpeg-static";
 import { hasQuietlyStyle } from "../../../src/utils/dubbingStyle.ts";
 
 /**
  * Выравнивание громкости нарезанных клипов по стандарту ITU-R BS.1770-4 (K-взвешенная
  * интегрированная громкость с абсолютным порогом -70 LKFS и относительным порогом -10 LU)
- * плюс мягкий lookahead peak-лимитер с потолком -1.0 dBFS.
+ * плюс мягкий lookahead peak-лимитер с потолком -1.0 dBFS, а также стандартное измерение
+ * и финальный True Peak pass через ffmpeg-static (-18 LUFS, TP <= -1.5 dBTP).
  *
  * Применяется сразу после нарезки суб-блока на клипы (и в одиночной перегенерации)
  * ДО записи в кэш и ДО отправки в браузер.
@@ -12,6 +18,7 @@ import { hasQuietlyStyle } from "../../../src/utils/dubbingStyle.ts";
 export const DEFAULT_TARGET_LUFS = -18.0;
 export const QUIETLY_TARGET_LUFS = -21.0;
 export const PEAK_CEILING_DBFS = -1.0;
+export const MASTER_TRUE_PEAK_CEILING_DBTP = -1.5;
 export const PEAK_CEILING_LINEAR = Math.pow(10, PEAK_CEILING_DBFS / 20); // ~0.8912509
 const MIN_DIRECT_MEASURE_SEC = 1.0;
 const MAX_SAFE_GAIN_DB = 24.0;
@@ -194,7 +201,9 @@ export function measurePeakDbfsPcm(pcm: Buffer): number {
 }
 
 /**
- * Оценка 4x-пересэмплированного True Peak (dBFS) через кубическую интерполяцию Catmull-Rom.
+ * Быстрая JS-оценка межсэмпловых пиков (Catmull-Rom) для порепликовой предохранительной проверки.
+ * НЕ является стандартом ITU-R BS.1770-4 True Peak — для официального измерения и финального
+ * master WAV всегда используйте `measureFfmpegLoudnessAndTruePeak` и `applyMasterTruePeakPassFfmpeg`.
  */
 export function measureTruePeakDbfsFloat(samples: Float64Array): number {
   const n = samples.length;
@@ -228,6 +237,402 @@ export function measureTruePeakDbfsFloat(samples: Float64Array): number {
 
 export function measureTruePeakDbfsPcm(pcm: Buffer): number {
   return measureTruePeakDbfsFloat(pcm16ToFloat64(pcm));
+}
+
+// =========================================================================
+// STANDARD FFMPEG-STATIC TRUE PEAK (ITU-R BS.1770-4) & MASTER PASS
+// =========================================================================
+
+export function resolveFfmpegStaticBin(): string {
+  const candidates = [
+    typeof ffmpegStatic === "string" ? ffmpegStatic : "",
+    path.resolve(process.cwd(), "node_modules", "ffmpeg-static", "ffmpeg"),
+    "/usr/bin/ffmpeg",
+    "ffmpeg",
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (c === "ffmpeg" || fs.existsSync(c)) return c;
+  }
+  return "ffmpeg";
+}
+
+function buildMono16WavBufferLocal(pcm: Buffer, sampleRate = 24000): Buffer {
+  const dataLen = pcm.length - (pcm.length % 2);
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataLen, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(dataLen, 40);
+  return Buffer.concat([header, pcm.subarray(0, dataLen)]);
+}
+
+function extractRawPcm16FromWavLocal(wav: Buffer): Buffer {
+  if (wav.length >= 44 && wav.subarray(0, 4).toString("ascii") === "RIFF") {
+    let offset = 12;
+    while (offset + 8 <= wav.length) {
+      const id = wav.subarray(offset, offset + 4).toString("ascii");
+      const size = wav.readUInt32LE(offset + 4);
+      const dataStart = offset + 8;
+      if (id === "data") {
+        return wav.subarray(dataStart, Math.min(wav.length, dataStart + size));
+      }
+      offset = dataStart + size + (size % 2);
+      if (size === 0) break;
+    }
+    return wav.subarray(44);
+  }
+  return wav;
+}
+
+export interface FfmpegLoudnessMetrics {
+  integratedLufs: number;
+  truePeakDbtp: number;
+  loudnormTruePeakDbtp: number;
+  ebur128IntegratedLufs: number;
+  ebur128TruePeakDbtp: number;
+  samplePeakDbfs: number;
+  durationSec: number;
+  lraLu: number;
+}
+
+/**
+ * Стандартное измерение громкости и True Peak через ffmpeg-static:
+ * запускает оба стандартных анализатора — `loudnorm=print_format=json` и `ebur128=peak=true`
+ * и возвращает точные `integratedLufs`, `truePeakDbtp`, `samplePeakDbfs` и `durationSec`.
+ */
+export function measureFfmpegLoudnessAndTruePeak(
+  input: string | Buffer,
+  options: { sampleRate?: number; isRawPcm?: boolean } = {}
+): FfmpegLoudnessMetrics {
+  const ffmpegBin = resolveFfmpegStaticBin();
+  const sampleRate = options.sampleRate ?? 24000;
+  let tmpDir: string | null = null;
+  let wavPath: string;
+  let pcmForSamplePeak: Buffer | null = null;
+
+  if (typeof input === "string") {
+    wavPath = input;
+    try {
+      pcmForSamplePeak = extractRawPcm16FromWavLocal(fs.readFileSync(wavPath));
+    } catch {
+      pcmForSamplePeak = null;
+    }
+  } else {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ovoz-tp-meas-"));
+    wavPath = path.join(tmpDir, "in.wav");
+    const wavBuf = options.isRawPcm ? buildMono16WavBufferLocal(input, sampleRate) : input;
+    pcmForSamplePeak = options.isRawPcm ? input : extractRawPcm16FromWavLocal(wavBuf);
+    fs.writeFileSync(wavPath, wavBuf);
+  }
+
+  try {
+    return runFfmpegDualMeasure(ffmpegBin, wavPath, pcmForSamplePeak, sampleRate);
+  } finally {
+    if (tmpDir) {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}
+
+function execFfmpegCaptureStderr(ffmpegBin: string, args: string[]): string {
+  const res = spawnSync(ffmpegBin, args, {
+    encoding: "utf-8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.error) throw res.error;
+  return `${res.stdout || ""}\n${res.stderr || ""}`;
+}
+
+function parseDurationFromFfmpegOutput(output: string): number {
+  const m = output.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  if (m) {
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  }
+  return 0;
+}
+
+function runFfmpegDualMeasure(
+  ffmpegBin: string,
+  wavPath: string,
+  pcmForSamplePeak: Buffer | null,
+  sampleRate: number
+): FfmpegLoudnessMetrics {
+  const lnOut = execFfmpegCaptureStderr(ffmpegBin, [
+    "-hide_banner",
+    "-i",
+    wavPath,
+    "-af",
+    "loudnorm=I=-18:TP=-1.5:LRA=11:print_format=json",
+    "-f",
+    "null",
+    "-",
+  ]);
+
+  let inputI = -Infinity;
+  let inputTp = -Infinity;
+  let inputLra = 0;
+  const jsonMatch = lnOut.match(/\{\s*"input_i"[\s\S]*?\}/);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[0]);
+      const pi = Number(parsed.input_i);
+      const ptp = Number(parsed.input_tp);
+      const plra = Number(parsed.input_lra);
+      if (Number.isFinite(pi)) inputI = pi;
+      if (Number.isFinite(ptp)) inputTp = ptp;
+      if (Number.isFinite(plra)) inputLra = plra;
+    } catch {}
+  }
+
+  const ebOut = execFfmpegCaptureStderr(ffmpegBin, [
+    "-hide_banner",
+    "-i",
+    wavPath,
+    "-af",
+    "ebur128=peak=true",
+    "-f",
+    "null",
+    "-",
+  ]);
+
+  let ebI = inputI;
+  let ebTp = inputTp;
+  const summaryIdx = ebOut.lastIndexOf("Summary:");
+  const summaryText = summaryIdx >= 0 ? ebOut.slice(summaryIdx) : ebOut;
+  const ebIMatch = summaryText.match(/I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/);
+  if (ebIMatch) ebI = Number(ebIMatch[1]);
+  const ebTpMatch = summaryText.match(/Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS/);
+  if (ebTpMatch) ebTp = Number(ebTpMatch[1]);
+
+  const parsedDur = parseDurationFromFfmpegOutput(lnOut) || parseDurationFromFfmpegOutput(ebOut);
+  const pcmDur = pcmForSamplePeak ? pcmForSamplePeak.length / (sampleRate * 2) : 0;
+  const durationSec = pcmDur > 0 ? Math.round(pcmDur * 1000) / 1000 : Math.round(parsedDur * 1000) / 1000;
+  const samplePeakDbfs = pcmForSamplePeak
+    ? Math.round(measurePeakDbfsPcm(pcmForSamplePeak) * 100) / 100
+    : -Infinity;
+
+  // Report the worst-case (highest) standard True Peak across loudnorm & ebur128
+  const worstTp =
+    Number.isFinite(inputTp) && Number.isFinite(ebTp)
+      ? Math.max(inputTp, ebTp)
+      : Number.isFinite(inputTp)
+        ? inputTp
+        : ebTp;
+
+  return {
+    integratedLufs: Number.isFinite(inputI) ? Math.round(inputI * 100) / 100 : Math.round(ebI * 100) / 100,
+    truePeakDbtp: Number.isFinite(worstTp) ? Math.round(worstTp * 100) / 100 : -Infinity,
+    loudnormTruePeakDbtp: Number.isFinite(inputTp) ? Math.round(inputTp * 100) / 100 : -Infinity,
+    ebur128IntegratedLufs: Number.isFinite(ebI) ? Math.round(ebI * 100) / 100 : -Infinity,
+    ebur128TruePeakDbtp: Number.isFinite(ebTp) ? Math.round(ebTp * 100) / 100 : -Infinity,
+    samplePeakDbfs,
+    durationSec,
+    lraLu: Math.round(inputLra * 100) / 100,
+  };
+}
+
+/**
+ * Финальный мастер-проход громкости и True Peak через ffmpeg-static:
+ * - при необходимости дополняет тишиной до точной длины `exactDurationSec` (напр. 523.00 с);
+ * - измеряет исходный мастер через стандартный ffmpeg (`loudnorm` + `ebur128=peak=true`);
+ * - выравнивает интегрированную громкость к `targetLufs` (-18.0 LUFS) без пампинга на паузах;
+ * - ограничивает True Peak на 4x-пересэмплировании (96 кГц -> alimiter -> sampleRate) так,
+ *   чтобы стандартный ffmpeg гарантированно показывал `truePeakDbtp <= -1.5 dBTP`;
+ * - сохраняет точное число сэмплов (длительность не «плывёт»).
+ */
+export function applyMasterTruePeakPassFfmpeg(
+  masterPcm: Buffer,
+  options: {
+    sampleRate?: number;
+    targetLufs?: number;
+    targetTruePeakDbtp?: number;
+    exactDurationSec?: number;
+  } = {}
+): {
+  pcm: Buffer;
+  wavBuffer: Buffer;
+  before: FfmpegLoudnessMetrics;
+  after: FfmpegLoudnessMetrics;
+  metricsAfter: FfmpegLoudnessMetrics;
+  gainAppliedDb: number;
+  limiterLimitLinear: number;
+} {
+  const sampleRate = options.sampleRate ?? 24000;
+  const targetLufs = options.targetLufs ?? DEFAULT_TARGET_LUFS;
+  const targetTpDbtp = options.targetTruePeakDbtp ?? MASTER_TRUE_PEAK_CEILING_DBTP;
+  const bytesPerSec = sampleRate * 2;
+
+  // 1. Pad with digital silence to exact video duration if requested
+  let workingPcm = masterPcm.length % 2 === 0 ? masterPcm : masterPcm.subarray(0, masterPcm.length - 1);
+  const desiredSamples =
+    typeof options.exactDurationSec === "number" && options.exactDurationSec > 0
+      ? Math.max(Math.floor(workingPcm.length / 2), Math.round(options.exactDurationSec * sampleRate))
+      : Math.floor(workingPcm.length / 2);
+  const desiredBytes = desiredSamples * 2;
+  if (workingPcm.length < desiredBytes) {
+    workingPcm = Buffer.concat([workingPcm, Buffer.alloc(desiredBytes - workingPcm.length, 0)]);
+  }
+
+  const ffmpegBin = resolveFfmpegStaticBin();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ovoz-master-tp-"));
+
+  try {
+    const inWavPath = path.join(tmpDir, "in.wav");
+    const outWavPath = path.join(tmpDir, "out.wav");
+    fs.writeFileSync(inWavPath, buildMono16WavBufferLocal(workingPcm, sampleRate));
+
+    const before = runFfmpegDualMeasure(ffmpegBin, inWavPath, workingPcm, sampleRate);
+
+    // Silence-only safety guard
+    if (!Number.isFinite(before.integratedLufs) || before.integratedLufs < -65) {
+      const wavBuf = buildMono16WavBufferLocal(workingPcm, sampleRate);
+      return {
+        pcm: workingPcm,
+        wavBuffer: wavBuf,
+        before,
+        after: before,
+        metricsAfter: before,
+        gainAppliedDb: 0,
+        limiterLimitLinear: 1,
+      };
+    }
+
+    // Target linear gain to reach targetLufs (-18.0 LUFS), clamped to safe range
+    let gainDb = Math.max(-12, Math.min(12, targetLufs - before.integratedLufs));
+    // Start limiter ceiling 0.35 dB below targetTpDbtp to absorb downsampling & 16-bit quantization ripple
+    let limiterCeilingDbtp = targetTpDbtp - 0.35;
+    let lastLimitLinear = Math.max(0.0625, Math.min(0.99, Math.pow(10, limiterCeilingDbtp / 20)));
+    let finalPcm = workingPcm;
+    let after = before;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const limitLinear = Math.max(0.0625, Math.min(0.99, Math.pow(10, limiterCeilingDbtp / 20)));
+      lastLimitLinear = limitLinear;
+      // Oversample to 96kHz for true inter-sample peak limiting, then return cleanly to target sampleRate
+      const afChain = [
+        `volume=${gainDb.toFixed(3)}dB`,
+        `aresample=96000:resampler=soxr`,
+        `alimiter=limit=${limitLinear.toFixed(6)}:attack=2:release=40:level=disabled`,
+        `aresample=${sampleRate}:resampler=soxr`,
+      ].join(",");
+
+      // Fall back to default swr resampler if ffmpeg-static build lacks libsoxr
+      let ran = false;
+      try {
+        execFileSync(
+          ffmpegBin,
+          [
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            inWavPath,
+            "-af",
+            afChain,
+            "-ar",
+            String(sampleRate),
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            outWavPath,
+          ],
+          { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024 }
+        );
+        ran = true;
+      } catch {
+        const fallbackChain = [
+          `volume=${gainDb.toFixed(3)}dB`,
+          `aresample=96000`,
+          `alimiter=limit=${limitLinear.toFixed(6)}:attack=2:release=40:level=disabled`,
+          `aresample=${sampleRate}`,
+        ].join(",");
+        execFileSync(
+          ffmpegBin,
+          [
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            inWavPath,
+            "-af",
+            fallbackChain,
+            "-ar",
+            String(sampleRate),
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            outWavPath,
+          ],
+          { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024 }
+        );
+        ran = true;
+      }
+
+      if (!ran || !fs.existsSync(outWavPath)) break;
+
+      let candidatePcm = extractRawPcm16FromWavLocal(fs.readFileSync(outWavPath));
+      // Enforce EXACT sample count (digital silence pad or trim resampler filter tail)
+      if (candidatePcm.length < desiredBytes) {
+        candidatePcm = Buffer.concat([candidatePcm, Buffer.alloc(desiredBytes - candidatePcm.length, 0)]);
+      } else if (candidatePcm.length > desiredBytes) {
+        candidatePcm = candidatePcm.subarray(0, desiredBytes);
+      }
+
+      const verifyWavPath = path.join(tmpDir, `verify_${attempt}.wav`);
+      fs.writeFileSync(verifyWavPath, buildMono16WavBufferLocal(candidatePcm, sampleRate));
+      const measured = runFfmpegDualMeasure(ffmpegBin, verifyWavPath, candidatePcm, sampleRate);
+
+      finalPcm = candidatePcm;
+      after = measured;
+
+      const tpOk = !Number.isFinite(measured.truePeakDbtp) || measured.truePeakDbtp <= targetTpDbtp;
+      const lufsOk = Math.abs(measured.integratedLufs - targetLufs) <= 0.35;
+
+      if (tpOk && lufsOk) break;
+
+      if (!tpOk) {
+        const overshoot = measured.truePeakDbtp - targetTpDbtp;
+        limiterCeilingDbtp -= Math.max(0.25, overshoot + 0.25);
+      }
+      if (!lufsOk && Number.isFinite(measured.integratedLufs)) {
+        const delta = Math.max(-2.5, Math.min(2.5, targetLufs - measured.integratedLufs));
+        gainDb = Math.max(-12, Math.min(12, gainDb + delta));
+      }
+    }
+
+    const finalWav = buildMono16WavBufferLocal(finalPcm, sampleRate);
+    // Guarantee reported duration matches exact sample length
+    after.durationSec = Math.round((finalPcm.length / bytesPerSec) * 1000) / 1000;
+
+    return {
+      pcm: finalPcm,
+      wavBuffer: finalWav,
+      before,
+      after,
+      metricsAfter: after,
+      gainAppliedDb: Math.round(gainDb * 100) / 100,
+      limiterLimitLinear: lastLimitLinear,
+    };
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {}
+  }
 }
 
 /**

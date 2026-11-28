@@ -38,6 +38,7 @@ import {
   type ResolvedBatchSpeaker,
   type TtsPayloadObservation,
   buildSingleSpeakerVoiceConfig,
+  evaluateSubBlockQa,
   setTtsPayloadObserverForTesting,
   setFakeStoredVoiceValidatorForTesting,
   synthesizeDialogueInMacroBlocks,
@@ -48,6 +49,13 @@ import {
   setVoiceLockFakeFaultInjectorForTesting,
   synthesizeDialogueInVoiceLockMode,
 } from "../server/services/dubbing/voiceLockEngine.ts";
+import {
+  applyMasterTruePeakPassFfmpeg,
+  MASTER_TRUE_PEAK_CEILING_DBTP,
+  measureFfmpegLoudnessAndTruePeak,
+} from "../server/services/dubbing/loudnessLeveler.ts";
+import { assembleStrictTimecodeMasterPcm } from "../server/services/verbatimStoryboardService.ts";
+import { PCM_BYTES_PER_SEC, PCM_SAMPLE_RATE } from "../server/services/dubbing/batchAudioSlicer.ts";
 
 process.env.DUBBING_FAKE_TTS = "1";
 
@@ -452,17 +460,42 @@ async function main() {
     assert.strictEqual(partialRes.ttsCallsUsed, 2, "Must NOT auto-retry or call single-turn recovery (still 2 TTS calls)");
     const azizTrack = partialRes.speakerTracks.find((t) => t.speakerId === azizSpeakerId)!;
     const veronikaTrack = partialRes.speakerTracks.find((t) => t.speakerId === veronikaSpeakerId)!;
-    assert.strictEqual(azizTrack.status, "failed", "Aziz track must be marked failed");
+    assert.strictEqual(azizTrack.status, "failed", "Aziz track-level status must be marked failed");
     assert.strictEqual(veronikaTrack.status, "ok", "Veronika track must remain intact and ok");
+    assert.deepStrictEqual(
+      azizTrack.badClipIndices,
+      [5],
+      `Expected ONLY badClipIndices=[5], got ${JSON.stringify(azizTrack.badClipIndices)}`
+    );
     const azizFailedTurns = partialRes.turns.filter(
       (t) => t.speakerId === azizSpeakerId && t.qa === "failed"
+    );
+    const azizOkTurns = partialRes.turns.filter(
+      (t) => t.speakerId === azizSpeakerId && t.qa === "ok"
     );
     const veronikaOkTurns = partialRes.turns.filter(
       (t) => t.speakerId === veronikaSpeakerId && t.qa === "ok" && Boolean(t.wavBase64)
     );
-    assert.strictEqual(azizFailedTurns.length, 37, "All 37 Aziz turns must be marked failed");
+    assert.strictEqual(
+      azizFailedTurns.length,
+      1,
+      `ONLY the 1 bad turn index (5) should be marked qa=failed, got ${azizFailedTurns.length}`
+    );
+    assert.strictEqual(
+      azizOkTurns.length,
+      36,
+      `The other 36 clean Aziz turns must stay qa=ok, got ${azizOkTurns.length}`
+    );
+    assert.ok(
+      azizFailedTurns[0].qaReason && azizFailedTurns[0].qaReason.length > 0,
+      "Bad turn must carry its specific qaReason"
+    );
+    assert.ok(
+      azizOkTurns.every((t) => !t.qaReason),
+      "Clean turns of the same speaker must NOT carry qaReason"
+    );
     assert.strictEqual(veronikaOkTurns.length, 42, "All 42 Veronika turns must remain intact with audio");
-    console.log("✔ Test 9 passed: Speaker track failure isolated cleanly, other speaker preserved, 0 recovery swap");
+    console.log("✔ Test 9 passed: Track-level status=failed, ONLY badClipIndices=[5] marked qa=failed, other 36 Aziz turns stay qa=ok, Veronika intact");
 
     // -----------------------------------------------------------------------
     // TEST 10: Missing / expired stored voice throws clear error BEFORE TTS
@@ -586,7 +619,211 @@ async function main() {
     assert.strictEqual(qaObs.length, 2);
     console.log("✔ Test 13 passed: Identity QA drift marks overallSuccess=false with ZERO auto-retry");
 
-    console.log("\n✅ ALL 13 STAGE 2 VOICE LOCK FAKE TESTS PASSED!");
+    // -----------------------------------------------------------------------
+    // TEST 14: Emotional vocal-burst turn (2.74s in 2s window + 1s gap, gently amused) PASSES Voice Lock QA with warning only;
+    //          overflowing turn (> available timeline) FAILS QA!
+    // -----------------------------------------------------------------------
+    const makeTonePcm = (durSec: number, freqHz = 180, amp = 0.25): Buffer => {
+      const n = Math.round(durSec * PCM_SAMPLE_RATE);
+      const buf = Buffer.alloc(n * 2);
+      for (let i = 0; i < n; i++) {
+        const v = Math.round(Math.sin((2 * Math.PI * freqHz * i) / PCM_SAMPLE_RATE) * amp * 32767);
+        buf.writeInt16LE(Math.max(-32768, Math.min(32767, v)), i * 2);
+      }
+      return buf;
+    };
+
+    const emotionalTurn: BatchInputTurn = {
+      index: 73,
+      id: "turn_74",
+      speakerId: azizSpeakerId,
+      speakerName: "Азиз",
+      speakerGender: "male",
+      text: "Ha, albatta, kulgili chiqdi!",
+      cleanSpeechText: "<laugh> Ha, albatta, kulgili chiqdi!",
+      style: "gently amused",
+      intonationRu: "С лёгкой улыбкой и смехом",
+      startSec: 477,
+      endSec: 479,
+      gapAfterSec: 1.0,
+      nextTurnStartSec: 480,
+      rawTurn: {},
+    };
+
+    const singleAzizMap = new Map<string, ResolvedBatchSpeaker>([
+      [azizSpeakerId, speakerMap.get(azizSpeakerId)!],
+    ]);
+
+    const emoPassQa = evaluateSubBlockQa({
+      expectedTurns: [emotionalTurn],
+      slicedClips: [
+        {
+          pcm: makeTonePcm(2.74, 140),
+          startMs: 214180,
+          endMs: 216920,
+          durationSec: 2.74,
+          method: "transcribe_aligned",
+          spokenText: "Ha, albatta, kulgili chiqdi!",
+          detectedVoice: "male",
+          boundarySnapped: true,
+        },
+      ],
+      transcriptText: "Ha, albatta, kulgili chiqdi!",
+      speakerMap: singleAzizMap,
+      voiceLockMode: true,
+    });
+    assert.strictEqual(
+      emoPassQa.passed,
+      true,
+      `Emotional turn 2.74s fitting 3.0s available timeline must PASS Voice Lock QA, got reasons: ${emoPassQa.reasons.join("; ")}`
+    );
+    assert.strictEqual(emoPassQa.badClipIndices.length, 0, "Fitting emotional turn must have 0 badClipIndices");
+
+    // Now test a genuinely overflowing 4.5s clip in the same 3.0s available timeline -> MUST FAIL!
+    const emoOverflowQa = evaluateSubBlockQa({
+      expectedTurns: [emotionalTurn],
+      slicedClips: [
+        {
+          pcm: makeTonePcm(4.8, 140),
+          startMs: 214180,
+          endMs: 218980,
+          durationSec: 4.8,
+          method: "transcribe_aligned",
+          spokenText: "Ha, albatta, kulgili chiqdi!",
+          detectedVoice: "male",
+          boundarySnapped: true,
+        },
+      ],
+      transcriptText: "Ha, albatta, kulgili chiqdi!",
+      speakerMap: singleAzizMap,
+      voiceLockMode: true,
+    });
+    assert.strictEqual(
+      emoOverflowQa.passed,
+      false,
+      "Clip overflowing available timeline + burst allowance must FAIL Voice Lock QA"
+    );
+    assert.deepStrictEqual(emoOverflowQa.badClipIndices, [0]);
+    console.log("✔ Test 14 passed: Emotional 2.74s turn in 2s+1s window passes Voice Lock QA (warning only); overflowing clip fails");
+
+    // -----------------------------------------------------------------------
+    // TEST 15: Standard ffmpeg-static True Peak pass (<= -1.5 dBTP, ~-18 LUFS)
+    //          verified via ffmpeg loudnorm + ebur128=peak=true (NOT Catmull-Rom)
+    // -----------------------------------------------------------------------
+    // Construct a hot multi-harmonic speech-like waveform that creates strong inter-sample True Peaks > 0 dBTP
+    const hotSec = 6.0;
+    const hotSamples = Math.round(hotSec * PCM_SAMPLE_RATE);
+    const hotPcm = Buffer.alloc(hotSamples * 2);
+    for (let i = 0; i < hotSamples; i++) {
+      const t = i / PCM_SAMPLE_RATE;
+      // Alternating hot impulses + sibilant high-frequency carrier near Nyquist/4 that causes strong inter-sample peaks
+      const env = Math.sin(2 * Math.PI * 1.5 * t) > -0.3 ? 1.0 : 0.15;
+      const sig =
+        (0.55 * Math.sin(2 * Math.PI * 185 * t) +
+          0.35 * Math.sin(2 * Math.PI * 2900 * t) +
+          0.35 * Math.sin(2 * Math.PI * 5950 * t + 0.7)) *
+        env;
+      const clamped = Math.max(-0.98, Math.min(0.98, sig));
+      hotPcm.writeInt16LE(Math.round(clamped * 32767), i * 2);
+    }
+
+    const masteredHot = applyMasterTruePeakPassFfmpeg(hotPcm, {
+      sampleRate: PCM_SAMPLE_RATE,
+      targetLufs: -18.0,
+      targetTruePeakDbtp: MASTER_TRUE_PEAK_CEILING_DBTP,
+      exactDurationSec: hotSec,
+    });
+    assert.ok(
+      masteredHot.metricsAfter.truePeakDbtp <= -1.5,
+      `Standard ffmpeg True Peak must be <= -1.5 dBTP, got ${masteredHot.metricsAfter.truePeakDbtp} dBTP`
+    );
+    assert.ok(
+      masteredHot.metricsAfter.ebur128TruePeakDbtp <= -1.5,
+      `ffmpeg ebur128 True Peak must be <= -1.5 dBTP, got ${masteredHot.metricsAfter.ebur128TruePeakDbtp} dBTP`
+    );
+    assert.ok(
+      masteredHot.metricsAfter.loudnormTruePeakDbtp <= -1.5,
+      `ffmpeg loudnorm True Peak must be <= -1.5 dBTP, got ${masteredHot.metricsAfter.loudnormTruePeakDbtp} dBTP`
+    );
+    assert.ok(
+      masteredHot.metricsAfter.integratedLufs >= -19.5 && masteredHot.metricsAfter.integratedLufs <= -16.8,
+      `ffmpeg integrated loudness must be near -18 LUFS, got ${masteredHot.metricsAfter.integratedLufs} LUFS`
+    );
+
+    // Also verify the rebuilt Tiggo 8 fixed master WAV if present on disk
+    const fixedMasterPath = path.resolve(
+      process.cwd(),
+      "public",
+      "audio",
+      "voice-lock-stage2",
+      "tiggo8-M2-F1-master-fixed.wav"
+    );
+    if (fs.existsSync(fixedMasterPath)) {
+      const mFixed = measureFfmpegLoudnessAndTruePeak(fixedMasterPath);
+      assert.ok(
+        Math.abs(mFixed.durationSec - 523.0) <= 0.01,
+        `tiggo8-M2-F1-master-fixed.wav duration must be 523.00s, got ${mFixed.durationSec}`
+      );
+      assert.ok(
+        mFixed.truePeakDbtp <= -1.5,
+        `tiggo8-M2-F1-master-fixed.wav ffmpeg True Peak must be <= -1.5 dBTP, got ${mFixed.truePeakDbtp}`
+      );
+      assert.ok(
+        mFixed.integratedLufs >= -19.0 && mFixed.integratedLufs <= -17.0,
+        `tiggo8-M2-F1-master-fixed.wav ffmpeg LUFS must be near -18, got ${mFixed.integratedLufs}`
+      );
+    }
+    console.log(
+      `✔ Test 15 passed: Standard ffmpeg True Peak verified (${masteredHot.metricsAfter.truePeakDbtp.toFixed(2)} dBTP <= -1.5 dBTP, ${masteredHot.metricsAfter.integratedLufs.toFixed(2)} LUFS)`
+    );
+
+    // -----------------------------------------------------------------------
+    // TEST 16: Master track length padded with digital silence to exact video duration
+    // -----------------------------------------------------------------------
+    const shortClip = makeTonePcm(2.0, 220, 0.2);
+    const assembledPad = await assembleStrictTimecodeMasterPcm(
+      [
+        {
+          startSec: 0,
+          endSec: 2,
+          pcm: shortClip,
+          rawUnstretchedPcm: shortClip,
+        },
+        {
+          startSec: 510,
+          endSec: 512,
+          pcm: shortClip,
+          rawUnstretchedPcm: shortClip,
+        },
+      ],
+      523.0,
+      PCM_SAMPLE_RATE
+    );
+    assert.strictEqual(
+      assembledPad.masterPcm.length,
+      Math.round(523.0 * PCM_BYTES_PER_SEC),
+      `Assembled master PCM must be exact 523.00s`
+    );
+    const masteredPad = applyMasterTruePeakPassFfmpeg(assembledPad.masterPcm, {
+      sampleRate: PCM_SAMPLE_RATE,
+      targetLufs: -18.0,
+      targetTruePeakDbtp: MASTER_TRUE_PEAK_CEILING_DBTP,
+      exactDurationSec: 523.0,
+    });
+    assert.ok(
+      Math.abs(masteredPad.metricsAfter.durationSec - 523.0) <= 0.01,
+      `Mastered WAV duration must be exact 523.00s, got ${masteredPad.metricsAfter.durationSec}`
+    );
+    // Verify 513s–523s tail is pure digital silence
+    let tailMax = 0;
+    for (let off = Math.round(513.0 * PCM_BYTES_PER_SEC); off + 1 < masteredPad.pcm.length; off += 2) {
+      const v = Math.abs(masteredPad.pcm.readInt16LE(off));
+      if (v > tailMax) tailMax = v;
+    }
+    assert.strictEqual(tailMax, 0, `Tail 513–523s must be pure digital silence, got max sample ${tailMax}`);
+    console.log("✔ Test 16 passed: Master WAV padded to exact 523.00s video duration with pure digital silence tail");
+
+    console.log("\n✅ ALL 16 STAGE 2 VOICE LOCK TESTS PASSED!");
   } finally {
     setTtsPayloadObserverForTesting(null);
     setFakeStoredVoiceValidatorForTesting(null);

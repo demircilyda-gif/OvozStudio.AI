@@ -119,6 +119,7 @@ export interface BatchInputTurn {
   startSec?: number;
   endSec?: number;
   gapAfterSec?: number;
+  nextTurnStartSec?: number;
   emotion?: string;
   intonationRu?: string;
   originalTextRu?: string;
@@ -161,6 +162,8 @@ export interface BatchSynthesizedTurnResult {
 export interface SubBlockQaEvaluation {
   passed: boolean;
   reasons: string[];
+  warnings?: string[];
+  perClipReasons?: Record<number, string[]>;
   blockDurationRatio: number;
   transcriptWordRatio?: number;
   transcriptText?: string;
@@ -967,17 +970,29 @@ export function evaluateSubBlockQa(params: {
   }>;
   transcriptText?: string;
   speakerMap?: Map<string, ResolvedBatchSpeaker>;
+  voiceLockMode?: boolean;
 }): SubBlockQaEvaluation {
-  const { expectedTurns, slicedClips, transcriptText, speakerMap } = params;
+  const { expectedTurns, slicedClips, transcriptText, speakerMap, voiceLockMode = false } = params;
   const reasons: string[] = [];
+  const warnings: string[] = [];
   const badClipIndices: number[] = [];
   const badMethods: string[] = [];
+  const perClipReasons: Record<number, string[]> = {};
+
+  const recordClipFailure = (idx: number, reason: string) => {
+    reasons.push(reason);
+    if (!badClipIndices.includes(idx)) badClipIndices.push(idx);
+    if (!perClipReasons[idx]) perClipReasons[idx] = [];
+    if (!perClipReasons[idx].includes(reason)) perClipReasons[idx].push(reason);
+  };
 
   if (slicedClips.length !== expectedTurns.length) {
     reasons.push(`clip_count_mismatch (${slicedClips.length}/${expectedTurns.length})`);
     return {
       passed: false,
       reasons,
+      warnings,
+      perClipReasons,
       blockDurationRatio: 0,
       badClipIndices,
       badMethods,
@@ -996,7 +1011,7 @@ export function evaluateSubBlockQa(params: {
     const g = inferSpeakerGender(speakerMap?.get(t.speakerId), t);
     if (g) knownGenders.add(g);
   }
-  const hasMixedGenders = knownGenders.has("male") && knownGenders.has("female");
+  const hasMixedGenders = knownGenders.has("male" as const) && knownGenders.has("female" as const);
 
   // 1. Проверка методов нарезки и привязки границ к паузе >= 120 мс в пределах ±0.6 с
   for (let i = 0; i < slicedClips.length; i++) {
@@ -1005,12 +1020,14 @@ export function evaluateSubBlockQa(params: {
     if (DISALLOWED_CACHE_METHODS.has(m)) {
       if (!badMethods.includes(m)) badMethods.push(m);
       if (!badClipIndices.includes(i)) badClipIndices.push(i);
+      if (!perClipReasons[i]) perClipReasons[i] = [];
+      perClipReasons[i].push(`unreliable_slicing (${m})`);
     }
     if (clip.boundarySnapped === false) {
-      reasons.push(
+      recordClipFailure(
+        i,
         clip.boundaryIssue || `no_silence_boundary_near_cut (turn ${i})`
       );
-      if (!badClipIndices.includes(i)) badClipIndices.push(i);
     }
   }
   if (badMethods.length > 0) {
@@ -1021,70 +1038,24 @@ export function evaluateSubBlockQa(params: {
   for (let i = 0; i < slicedClips.length; i++) {
     const clip = slicedClips[i];
     if (clip.endMs <= clip.startMs) {
-      reasons.push(`invalid_clip_bounds (turn ${i}: ${clip.startMs}..${clip.endMs}ms)`);
-      if (!badClipIndices.includes(i)) badClipIndices.push(i);
+      recordClipFailure(i, `invalid_clip_bounds (turn ${i}: ${clip.startMs}..${clip.endMs}ms)`);
     }
     if (i > 0 && clip.startMs < slicedClips[i - 1].endMs - 2) {
-      reasons.push(
+      recordClipFailure(
+        i,
         `clip_overlap_or_order (turn ${i - 1} ends ${slicedClips[i - 1].endMs}ms > turn ${i} starts ${clip.startMs}ms)`
       );
-      if (!badClipIndices.includes(i)) badClipIndices.push(i);
     }
   }
 
-  // 3. Проверка длительности подблока и каждой реплики
-  // Для реплик <= 4 слогов: допустимый клип 0.3–1.6 с вместо отношения длительностей
-  let expectedBlockSec = 0;
-  let actualBlockSpeechSec = 0;
-  let nonShortTurnCount = 0;
-
-  for (let i = 0; i < expectedTurns.length; i++) {
-    const cleanText = stripLegacyPauseArtifacts(expectedTurns[i].cleanSpeechText);
-    const syl = Math.max(1, countSyllables(cleanText));
-    const expectedTurnSec = Math.max(0.35, syl / 4.8);
-    const actualTurnSec = Math.max(0, slicedClips[i].pcm.length / PCM_BYTES_PER_SEC);
-
-    if (syl <= 4) {
-      if (actualTurnSec < 0.3 || actualTurnSec > 1.6) {
-        reasons.push(
-          `short_turn_duration (turn ${i}: ${actualTurnSec.toFixed(2)}s outside 0.3–1.6s, syl=${syl})`
-        );
-        if (!badClipIndices.includes(i)) badClipIndices.push(i);
-      }
-      // В общий баланс блока для коротких реплик подставляем фактическую длину (если в пределах 0.3–1.6 с),
-      // чтобы короткие возгласы ("Yo'q!", "Ha!") не ломали blockDurationRatio
-      expectedBlockSec += actualTurnSec >= 0.3 && actualTurnSec <= 1.6 ? actualTurnSec : expectedTurnSec;
-      actualBlockSpeechSec += actualTurnSec;
-    } else {
-      nonShortTurnCount += 1;
-      expectedBlockSec += expectedTurnSec;
-      actualBlockSpeechSec += actualTurnSec;
-
-      const turnRatio = actualTurnSec / expectedTurnSec;
-      if (turnRatio < 0.6 || turnRatio > 1.6) {
-        reasons.push(
-          `clip_duration_ratio (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)})`
-        );
-        if (!badClipIndices.includes(i)) badClipIndices.push(i);
-      }
-    }
-  }
-
-  const blockDurationRatio =
-    Math.round((actualBlockSpeechSec / Math.max(0.35, expectedBlockSec)) * 100) / 100;
-  if (nonShortTurnCount > 0 && (blockDurationRatio < 0.7 || blockDurationRatio > 1.35)) {
-    reasons.push(
-      `block_duration_ratio (${actualBlockSpeechSec.toFixed(2)}s vs exp ${expectedBlockSec.toFixed(2)}s, ratio=${blockDurationRatio.toFixed(2)})`
-    );
-  }
-
-  // 4. Порепликовая проверка SPOKEN_TEXT (>= 75% слов + последнее слово в клипе) и VOICE (пол)
+  // 3. Порепликовая проверка SPOKEN_TEXT (>= 75% слов + последнее слово в клипе) и VOICE (пол)
+  // Выполняем ДО проверки длительности, чтобы в Voice Lock точно знать, прошёл ли текст/граница QA.
   const perTurnSpokenParts: string[] = [];
   for (let i = 0; i < expectedTurns.length; i++) {
     const clip = slicedClips[i];
     const turn = expectedTurns[i];
 
-    // 4a. Проверка пола голоса (если пол у пары разный)
+    // 3a. Проверка пола голоса (если пол у пары разный)
     if (hasMixedGenders) {
       const expectedGender = inferSpeakerGender(speakerMap?.get(turn.speakerId), turn);
       if (
@@ -1092,14 +1063,14 @@ export function evaluateSubBlockQa(params: {
         (clip.detectedVoice === "male" || clip.detectedVoice === "female") &&
         clip.detectedVoice !== expectedGender
       ) {
-        reasons.push(
+        recordClipFailure(
+          i,
           `turn_voice_gender_mismatch (turn ${i}: expected ${expectedGender}, heard ${clip.detectedVoice})`
         );
-        if (!badClipIndices.includes(i)) badClipIndices.push(i);
       }
     }
 
-    // 4b. Порепликовое совпадение текста >= 75% и наличие последнего слова реплики в клипе
+    // 3b. Порепликовое совпадение текста >= 75% и наличие последнего слова реплики в клипе
     if (typeof clip.spokenText === "string") {
       perTurnSpokenParts.push(clip.spokenText);
       const expTokens = tokenizeForQa(stripLegacyPauseArtifacts(turn.cleanSpeechText));
@@ -1107,8 +1078,7 @@ export function evaluateSubBlockQa(params: {
 
       if (expTokens.length > 0) {
         if (actTokens.length === 0) {
-          reasons.push(`turn_text_mismatch (turn ${i}: empty spoken text)`);
-          if (!badClipIndices.includes(i)) badClipIndices.push(i);
+          recordClipFailure(i, `turn_text_mismatch (turn ${i}: empty spoken text)`);
         } else {
           const expFreq = new Map<string, number>();
           const actFreq = new Map<string, number>();
@@ -1125,10 +1095,10 @@ export function evaluateSubBlockQa(params: {
           const overlapScore = Math.min(recall, symmetricOverlap);
 
           if (overlapScore < 0.75) {
-            reasons.push(
+            recordClipFailure(
+              i,
               `turn_text_mismatch (turn ${i}: overlap=${Math.round(overlapScore * 100)}% < 75%)`
             );
-            if (!badClipIndices.includes(i)) badClipIndices.push(i);
           }
 
           // Последнее слово реплики должно присутствовать в её клипе (в хвостовом окне, чтобы ловить обрез/сдвиг хвоста)
@@ -1140,13 +1110,156 @@ export function evaluateSubBlockQa(params: {
               : tailWindow.includes(lastExpectedWord);
 
           if (!hasLastWordInClip) {
-            reasons.push(
+            recordClipFailure(
+              i,
               `turn_text_mismatch (turn ${i}: missing last word "${lastExpectedWord}")`
             );
-            if (!badClipIndices.includes(i)) badClipIndices.push(i);
           }
         }
       }
+    }
+  }
+
+  // 4. Проверка длительности подблока и каждой реплики
+  // Для реплик <= 4 слогов: допустимый клип 0.3–1.6 с вместо отношения длительностей.
+  // Для Voice Lock: доступное время = (endSec - startSec) + gapAfterSec; для эмоциональных / <laugh>
+  // реплик добавляем допуск на вокальные вставки, и если клип помещается в доступный timeline без
+  // перекрытий и текст/границы верны — syllable-duration ratio считается предупреждением (warning), а не браком.
+  let expectedBlockSec = 0;
+  let actualBlockSpeechSec = 0;
+  let nonShortTurnCount = 0;
+
+  for (let i = 0; i < expectedTurns.length; i++) {
+    const turn = expectedTurns[i];
+    const cleanText = stripLegacyPauseArtifacts(turn.cleanSpeechText);
+    const syl = Math.max(1, countSyllables(cleanText));
+    const expectedTurnSec = Math.max(0.35, syl / 4.8);
+    const actualTurnSec = Math.max(0, slicedClips[i].pcm.length / PCM_BYTES_PER_SEC);
+
+    // Доступное окно в таймлайне = (endSec - startSec) + gapAfterSec (или до startSec следующей реплики)
+    const baseWindowSec =
+      typeof turn.startSec === "number" &&
+      typeof turn.endSec === "number" &&
+      turn.endSec > turn.startSec
+        ? turn.endSec - turn.startSec
+        : 0;
+    const gapSec =
+      typeof turn.gapAfterSec === "number" && turn.gapAfterSec > 0 ? turn.gapAfterSec : 0;
+    const availableFromNext =
+      typeof turn.startSec === "number" &&
+      typeof turn.nextTurnStartSec === "number" &&
+      turn.nextTurnStartSec > turn.startSec
+        ? turn.nextTurnStartSec - turn.startSec
+        : 0;
+    const availableTimelineSec = Math.max(
+      baseWindowSec > 0 ? baseWindowSec + gapSec : 0,
+      availableFromNext
+    );
+
+    const rawTextForTags = `${turn.text || ""} ${turn.cleanSpeechText || ""}`;
+    const styleLower = String(turn.style || "").toLowerCase();
+    const deliveryLower = String(turn.intonationRu || "").toLowerCase();
+    const hasLaughOrAmused =
+      /<\s*laugh\s*>/i.test(rawTextForTags) ||
+      styleLower.includes("gently amused") ||
+      /\b(?:kulib|hazil|kulgi|смех|смеясь|усмеш)/i.test(deliveryLower);
+    const hasOtherVocalBurst =
+      /<\s*(?:sigh|breath|cough)\s*>/i.test(rawTextForTags) ||
+      (styleLower.length > 0 &&
+        /(?:smiling|lightly excited|pleasantly surprised|warmly|softly|slightly concerned|slightly doubtful|slightly curious|pleased|gently reassuring)/i.test(
+          styleLower
+        ));
+    const vocalBurstAllowanceSec = hasLaughOrAmused ? 1.2 : hasOtherVocalBurst ? 0.6 : 0;
+
+    const noCoreClipError = !badClipIndices.includes(i);
+    const fitsAvailableTimeline =
+      availableTimelineSec > 0 && actualTurnSec <= availableTimelineSec + 0.02;
+
+    if (syl <= 4) {
+      const shortMaxSec = voiceLockMode ? 1.6 + vocalBurstAllowanceSec : 1.6;
+      if (actualTurnSec < 0.3 || actualTurnSec > shortMaxSec) {
+        if (
+          voiceLockMode &&
+          actualTurnSec >= 0.25 &&
+          fitsAvailableTimeline &&
+          noCoreClipError
+        ) {
+          warnings.push(
+            `short_turn_duration_warning (turn ${i}: ${actualTurnSec.toFixed(2)}s, avail ${availableTimelineSec.toFixed(2)}s, syl=${syl})`
+          );
+        } else {
+          recordClipFailure(
+            i,
+            `short_turn_duration (turn ${i}: ${actualTurnSec.toFixed(2)}s outside 0.3–${shortMaxSec.toFixed(1)}s, syl=${syl})`
+          );
+        }
+      }
+      expectedBlockSec +=
+        actualTurnSec >= 0.3 && (actualTurnSec <= shortMaxSec || (voiceLockMode && fitsAvailableTimeline))
+          ? actualTurnSec
+          : expectedTurnSec;
+      actualBlockSpeechSec += actualTurnSec;
+    } else {
+      nonShortTurnCount += 1;
+      const turnRatio = actualTurnSec / expectedTurnSec;
+      const expectedWithBurst = expectedTurnSec + vocalBurstAllowanceSec;
+      const burstRatio = actualTurnSec / expectedWithBurst;
+      let treatedAsTimelineFitWarning = false;
+
+      if (turnRatio < 0.6 || turnRatio > 1.6) {
+        if (voiceLockMode) {
+          if (actualTurnSec < 0.25) {
+            recordClipFailure(
+              i,
+              `clip_duration_too_short (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s)`
+            );
+          } else if (fitsAvailableTimeline && noCoreClipError) {
+            // Клип помещается до следующей реплики, текст и границы прошли QA -> warning, НЕ брак
+            warnings.push(
+              `clip_duration_ratio_warning (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)}, avail=${availableTimelineSec.toFixed(2)}s)`
+            );
+            treatedAsTimelineFitWarning = true;
+          } else if (
+            vocalBurstAllowanceSec > 0 &&
+            burstRatio >= 0.6 &&
+            burstRatio <= 1.6 &&
+            noCoreClipError &&
+            (availableTimelineSec <= 0 || fitsAvailableTimeline)
+          ) {
+            warnings.push(
+              `clip_duration_vocal_burst_warning (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp+burst ${expectedWithBurst.toFixed(2)}s, ratio=${turnRatio.toFixed(2)})`
+            );
+            treatedAsTimelineFitWarning = true;
+          } else {
+            recordClipFailure(
+              i,
+              `clip_duration_ratio (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, avail=${availableTimelineSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)})`
+            );
+          }
+        } else {
+          recordClipFailure(
+            i,
+            `clip_duration_ratio (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)})`
+          );
+        }
+      }
+
+      expectedBlockSec += treatedAsTimelineFitWarning ? actualTurnSec : expectedTurnSec;
+      actualBlockSpeechSec += actualTurnSec;
+    }
+  }
+
+  const blockDurationRatio =
+    Math.round((actualBlockSpeechSec / Math.max(0.35, expectedBlockSec)) * 100) / 100;
+  if (nonShortTurnCount > 0 && (blockDurationRatio < 0.7 || blockDurationRatio > 1.35)) {
+    if (voiceLockMode && badClipIndices.length === 0) {
+      warnings.push(
+        `block_duration_ratio_warning (${actualBlockSpeechSec.toFixed(2)}s vs exp ${expectedBlockSec.toFixed(2)}s, ratio=${blockDurationRatio.toFixed(2)})`
+      );
+    } else {
+      reasons.push(
+        `block_duration_ratio (${actualBlockSpeechSec.toFixed(2)}s vs exp ${expectedBlockSec.toFixed(2)}s, ratio=${blockDurationRatio.toFixed(2)})`
+      );
     }
   }
 
@@ -1222,6 +1335,8 @@ export function evaluateSubBlockQa(params: {
   return {
     passed: reasons.length === 0,
     reasons,
+    warnings,
+    perClipReasons,
     blockDurationRatio,
     transcriptWordRatio,
     transcriptText: effectiveTranscript,

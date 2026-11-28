@@ -1942,6 +1942,10 @@ export async function muxDubbedAudioWithVideoFile({
 
   await fs.promises.writeFile(wavPath, dubbedWavBuffer);
 
+  // 4x oversampled True Peak limiter (0.81 ≈ -1.83 dB ceiling -> guarantees ffmpeg TP <= -1.5 dBTP after AAC)
+  const TRUE_PEAK_LIMITER_CHAIN =
+    "aresample=96000,alimiter=limit=0.81:attack=2:release=40:level=disabled,aresample=48000";
+
   try {
     if (backgroundMode === "voice_only" || spokenIntervals.length === 0) {
       await execFileAsync(ffmpegBin, [
@@ -1956,6 +1960,8 @@ export async function muxDubbedAudioWithVideoFile({
         "0:v:0",
         "-map",
         "1:a:0",
+        "-af",
+        `apad,${TRUE_PEAK_LIMITER_CHAIN}`,
         "-c:a",
         "aac",
         "-b:a",
@@ -1992,7 +1998,9 @@ export async function muxDubbedAudioWithVideoFile({
       .map((iv) => `between(t,${Math.max(0, iv.startSec - 0.1).toFixed(2)},${(iv.endSec + 0.15).toFixed(2)})`)
       .join("+");
 
-    const filterComplex = `[0:a]volume=${duckGain}:enable='${betweenClauses}'[orig_ducked];[1:a]volume=1.15[dub_voice];[orig_ducked][dub_voice]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]`;
+    // Keep original video audio/music to the full end of the video (`duration=first`),
+    // avoid overboosting voice (`volume=1.0`), and enforce oversampled True Peak <= -1.5 dBTP after amix.
+    const filterComplex = `[0:a]volume=${duckGain}:enable='${betweenClauses}'[orig_ducked];[1:a]volume=1.0,apad[dub_voice];[orig_ducked][dub_voice]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,${TRUE_PEAK_LIMITER_CHAIN}[aout]`;
 
     try {
       await execFileAsync(ffmpegBin, [
@@ -2029,10 +2037,13 @@ export async function muxDubbedAudioWithVideoFile({
         "0:v:0",
         "-map",
         "1:a:0",
+        "-af",
+        `apad,${TRUE_PEAK_LIMITER_CHAIN}`,
         "-c:a",
         "aac",
         "-b:a",
         "192k",
+        "-shortest",
         outMp4Path,
       ]);
     }

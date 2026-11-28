@@ -45,6 +45,10 @@ import {
 } from "./server/config/characterVoices.ts";
 import { resolveFfmpegPath } from "./server/utils/ffmpegBinary.ts";
 import {
+  applyMasterTruePeakPassFfmpeg,
+  MASTER_TRUE_PEAK_CEILING_DBTP,
+} from "./server/services/dubbing/loudnessLeveler.ts";
+import {
   muxAudioChunkStore,
   MUX_AUDIO_CHUNK_MAX_BYTES,
 } from "./server/services/muxAudioChunkStore.ts";
@@ -6247,9 +6251,15 @@ app.post(
             24000
           );
 
-          const masterWavBuffer = buildWavBuffer(assembled.masterPcm, 24000, 1, 16);
+          const masteredVl = applyMasterTruePeakPassFfmpeg(assembled.masterPcm, {
+            sampleRate: 24000,
+            targetLufs: -18.0,
+            targetTruePeakDbtp: MASTER_TRUE_PEAK_CEILING_DBTP,
+            exactDurationSec: Math.max(resolvedTotalVideoDurationSec || 0, assembled.totalDurationSec),
+          });
+          const masterWavBuffer = buildWavBuffer(masteredVl.pcm, 24000, 1, 16);
           vlMasterAudioBase64 = masterWavBuffer.toString("base64");
-          vlTotalDuration = assembled.totalDurationSec;
+          vlTotalDuration = masteredVl.metricsAfter.durationSec;
 
           vlResult.turns.forEach((r, idx) => {
             const orig = batchInputTurns[r.index]?.rawTurn || {};
@@ -6334,12 +6344,20 @@ app.post(
             identityVersion: st.identityVersion,
             cacheKey: st.cacheKey,
             fromCache: st.fromCache,
+            cacheHit: st.fromCache,
             status: st.status,
             failureReasons: st.failureReasons,
+            warnings: st.warnings || [],
+            badClipIndices: st.badClipIndices || [],
+            error: st.failureReasons.length > 0 ? st.failureReasons.join("; ") : undefined,
             turnCount: st.turnCount,
+            turnsCount: st.turnCount,
+            okTurns: typeof st.okTurns === "number" ? st.okTurns : st.turnCount,
+            failedTurns: typeof st.failedTurns === "number" ? st.failedTurns : 0,
             partsSentCount: st.partsSentCount,
             rawDurationSec: st.rawDurationSec,
             ttsCallsUsed: st.ttsCallsUsed,
+            ttsCalls: st.ttsCallsUsed,
             alignmentCallsUsed: st.alignmentCallsUsed,
             identityQaCallsUsed: st.identityQaCallsUsed,
             acoustics: st.acoustics,
@@ -6487,9 +6505,15 @@ app.post(
             24000
           );
 
-          const masterWavBuffer = buildWavBuffer(assembled.masterPcm, 24000, 1, 16);
+          const masteredStd = applyMasterTruePeakPassFfmpeg(assembled.masterPcm, {
+            sampleRate: 24000,
+            targetLufs: -18.0,
+            targetTruePeakDbtp: MASTER_TRUE_PEAK_CEILING_DBTP,
+            exactDurationSec: Math.max(resolvedTotalVideoDurationSec || 0, assembled.totalDurationSec),
+          });
+          const masterWavBuffer = buildWavBuffer(masteredStd.pcm, 24000, 1, 16);
           masterAudioBase64 = masterWavBuffer.toString("base64");
-          totalDuration = assembled.totalDurationSec;
+          totalDuration = masteredStd.metricsAfter.durationSec;
 
           batchResult.turns.forEach((r, idx) => {
             const orig = batchInputTurns[r.index]?.rawTurn || {};
@@ -6708,8 +6732,14 @@ app.post("/api/podcast/stitch-dialogue-turns", requireCreditBalance(1), async (r
         resolvedTotalVideoDurationSec,
         24000
       );
-      totalPcm = assembled.masterPcm;
-      totalDurationSeconds = assembled.totalDurationSec;
+      const masteredStitch = applyMasterTruePeakPassFfmpeg(assembled.masterPcm, {
+        sampleRate: 24000,
+        targetLufs: -18.0,
+        targetTruePeakDbtp: MASTER_TRUE_PEAK_CEILING_DBTP,
+        exactDurationSec: Math.max(resolvedTotalVideoDurationSec || 0, assembled.totalDurationSec),
+      });
+      totalPcm = masteredStitch.pcm;
+      totalDurationSeconds = masteredStitch.metricsAfter.durationSec;
 
       updatedTurnsWithPlacement = extractedTurns.map((et, idx) => {
         const placement = assembled.actualPlacements[idx];
@@ -7106,8 +7136,14 @@ app.post("/api/podcast/synthesize-single-turn", requireCreditBalance(1), async (
           resolvedTotalVideoDurationSec,
           24000
         );
-        masterAudioBase64 = buildWavBuffer(assembled.masterPcm, 24000, 1, 16).toString("base64");
-        totalDurationSeconds = assembled.totalDurationSec;
+        const masteredRegen = applyMasterTruePeakPassFfmpeg(assembled.masterPcm, {
+          sampleRate: 24000,
+          targetLufs: -18.0,
+          targetTruePeakDbtp: MASTER_TRUE_PEAK_CEILING_DBTP,
+          exactDurationSec: Math.max(resolvedTotalVideoDurationSec || 0, assembled.totalDurationSec),
+        });
+        masterAudioBase64 = buildWavBuffer(masteredRegen.pcm, 24000, 1, 16).toString("base64");
+        totalDurationSeconds = masteredRegen.metricsAfter.durationSec;
 
         const targetIdx = mergedTurns.findIndex((t: any) => t.id === updatedTurn.id);
         if (targetIdx !== -1 && assembled.actualPlacements[targetIdx]) {

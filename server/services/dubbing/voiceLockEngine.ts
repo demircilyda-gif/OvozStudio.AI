@@ -121,6 +121,10 @@ export interface VoiceLockSpeakerTrackReport {
   fromCache: boolean;
   status: "ok" | "failed";
   failureReasons: string[];
+  warnings?: string[];
+  badClipIndices?: number[];
+  okTurns?: number;
+  failedTurns?: number;
   turnCount: number;
   partsSentCount: number;
   expectedSpeechSec: number;
@@ -1381,6 +1385,10 @@ export async function synthesizeDialogueInVoiceLockMode(
           fromCache: true,
           status: "ok",
           failureReasons: [],
+          warnings: [],
+          badClipIndices: [],
+          okTurns: job.turns.length,
+          failedTurns: 0,
           turnCount: job.turns.length,
           partsSentCount: job.turns.length,
           expectedSpeechSec: job.expectedSpeechSec,
@@ -1603,6 +1611,7 @@ export async function synthesizeDialogueInVoiceLockMode(
       })),
       transcriptText: aligned.rows.map((r) => r.spokenText).filter(Boolean).join(" "),
       speakerMap: singleSpeakerMap,
+      voiceLockMode: true,
     });
 
     if (!qaEval.passed) {
@@ -1651,18 +1660,34 @@ export async function synthesizeDialogueInVoiceLockMode(
       truePeakAfterDbfs: leveled[i]?.truePeakAfterDbfs ?? null,
     }));
 
-    // If track failed on ANY turn -> mark ALL turns of this speaker as failed (NO single-turn recovery / voice swap!),
-    // while keeping the OTHER speaker's track intact!
-    const failureSummaryStr =
-      trackStatus === "failed" ? trackFailureReasons.slice(0, 4).join("; ") : undefined;
+    // Track-level status stays "failed" if ANY clip failed or Identity QA failed,
+    // while per-turn qa="failed" & qaReason are assigned ONLY to genuinely bad indices from qaEval.badClipIndices
+    // (plus any missing turns). All other turns of the speaker receive qa="ok".
+    const badIndexSet = new Set<number>(qaEval.badClipIndices || []);
+    for (let i = 0; i < job.turns.length; i++) {
+      if (!aligned.rows[i]?.found || qaSlicedClips[i].method === "missing_turn") {
+        badIndexSet.add(i);
+      }
+    }
+    const sortedBadIndices = Array.from(badIndexSet).sort((a, b) => a - b);
 
     for (let i = 0; i < job.turns.length; i++) {
       const turn = job.turns[i];
+      const isBadTurn = badIndexSet.has(i);
+      const turnReasons = qaEval.perClipReasons?.[i] || [];
+      const perTurnQaReason = isBadTurn
+        ? turnReasons.length > 0
+          ? turnReasons.join("; ")
+          : !aligned.rows[i]?.found || qaSlicedClips[i].method === "missing_turn"
+            ? `turn_${i}_missing_in_alignment`
+            : aligned.rows[i]?.boundaryIssue || "clip_qa_failed"
+        : undefined;
+
       perGlobalIndexClip.set(turn.index, {
         pcm: leveledPcms[i],
         detail: turnDetails[i],
-        qa: trackStatus === "ok" ? "ok" : "failed",
-        qaReason: failureSummaryStr,
+        qa: isBadTurn ? "failed" : "ok",
+        qaReason: perTurnQaReason,
         speakerTrackStatus: trackStatus,
       });
     }
@@ -1697,6 +1722,10 @@ export async function synthesizeDialogueInVoiceLockMode(
       fromCache: false,
       status: trackStatus,
       failureReasons: trackFailureReasons,
+      warnings: qaEval.warnings || [],
+      badClipIndices: sortedBadIndices,
+      okTurns: job.turns.length - badIndexSet.size,
+      failedTurns: badIndexSet.size,
       turnCount: job.turns.length,
       partsSentCount: requestParts.length,
       expectedSpeechSec: job.expectedSpeechSec,

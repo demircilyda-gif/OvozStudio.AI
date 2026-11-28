@@ -452,11 +452,17 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       identityVersion: string;
       status: 'ok' | 'failed';
       error?: string;
-      ttsCalls: number;
-      turnsCount: number;
-      okTurns: number;
-      failedTurns: number;
+      failureReasons?: string[];
+      warnings?: string[];
+      badClipIndices?: number[];
+      ttsCalls?: number;
+      ttsCallsUsed?: number;
+      turnsCount?: number;
+      turnCount?: number;
+      okTurns?: number;
+      failedTurns?: number;
       cacheHit?: boolean;
+      fromCache?: boolean;
       identityQa?: {
         sameSpeakerBeginning: boolean;
         sameSpeakerMiddle: boolean;
@@ -1935,7 +1941,9 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
     setTurns(turnsWithBuiltInVoices);
     setNoSpeechIntervals(result.noSpeechIntervals);
-    setTotalVideoDurationSec(result.totalDurationSec);
+    setTotalVideoDurationSec((prev) =>
+      uploadedVideoFileId ? Math.max(prev, result.totalDurationSec) : result.totalDurationSec
+    );
     setMasterAudioMode('time_aligned');
     setExtraSpeakers([]);
     setMasterAudioBase64(null);
@@ -2290,11 +2298,20 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       const resolvedFileId = data.fileId || data.videoSessionId;
       setUploadedVideoFileId(resolvedFileId);
 
+      // Always record the real uploaded video duration (even when skipping Gemini analysis on imported scripts)
+      const realUploadedDurationSec = Math.max(
+        Number(data.videoDurationSec || 0),
+        Number(localDurationSec || 0)
+      );
+      if (realUploadedDurationSec > 0) {
+        setTotalVideoDurationSec((prev) => Math.max(prev, realUploadedDurationSec));
+      }
+
       // If no background job was requested (only possible when storyboardTextRu was already filled and user unchecked box)
       if (!data.jobId) {
         setIsUploadingVideo(false);
         setDialogueNotice(
-          `Видео "${file.name}" (${sizeMb} МБ) сохранено для сборки MP4.`
+          `Видео "${file.name}" (${sizeMb} МБ${realUploadedDurationSec > 0 ? `, ${Math.round(realUploadedDurationSec)}с` : ''}) сохранено для сборки MP4.`
         );
         return;
       }
@@ -2355,8 +2372,10 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                 ? sb.estimatedCostUsd
                 : Number(sb.estimatedCostUsd?.totalUsd ?? 0.05);
             const safeCost = Number.isFinite(parsedCost) ? parsedCost : 0.05;
-            const safeDuration = Number(
-              sb.totalVideoDurationSec || sb.totalDurationSec || resPayload.videoDurationSec || localDurationSec
+            const safeDuration = Math.max(
+              Number(localDurationSec || 0),
+              Number(resPayload.videoDurationSec || 0),
+              Number(sb.totalVideoDurationSec || sb.totalDurationSec || 0)
             );
 
             setTurns(turnsList);
@@ -5457,6 +5476,12 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                     ref={dubVideoRef}
                     src={uploadedVideoPreviewUrl}
                     controls
+                    onLoadedMetadata={(e) => {
+                      const d = e.currentTarget.duration;
+                      if (Number.isFinite(d) && d > 0) {
+                        setTotalVideoDurationSec((prev) => Math.max(prev, Math.round(d * 100) / 100));
+                      }
+                    }}
                     className="w-full h-full object-contain"
                   />
                 </div>
@@ -5543,6 +5568,38 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Voice Lock track-level failure summary line (separate from individual turns) */}
+            {voiceLockMode &&
+              voiceLockSpeakerReports.some(
+                (tr) => tr.status === 'failed' || (tr.identityQa && !tr.identityQa.passed)
+              ) && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-950 text-xs space-y-1">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-rose-700" />
+                    <span>Сбой на уровне трека Voice Lock (проблемные реплики отмечены отдельно ниже):</span>
+                  </div>
+                  {voiceLockSpeakerReports
+                    .filter((tr) => tr.status === 'failed' || (tr.identityQa && !tr.identityQa.passed))
+                    .map((tr) => {
+                      const reasonText =
+                        tr.error ||
+                        (Array.isArray(tr.failureReasons) && tr.failureReasons.length > 0
+                          ? tr.failureReasons.join('; ')
+                          : tr.identityQa && !tr.identityQa.passed
+                          ? tr.identityQa.explanationRu
+                          : 'требуется проверка трека');
+                      return (
+                        <div key={tr.speakerId} className="text-[11px] flex flex-wrap items-center gap-2">
+                          <span className="font-semibold">
+                            {tr.speakerName} ({tr.voiceId}):
+                          </span>
+                          <span>{reasonText}</span>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
 
             {/* Turn by turn list */}
             {turns.length === 0 ? (
@@ -6159,6 +6216,18 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {voiceLockSpeakerReports.map((tr) => {
                     const qaOk = tr.status === 'ok' && (!tr.identityQa || tr.identityQa.passed);
+                    const totalTurns = tr.turnsCount ?? tr.turnCount ?? 0;
+                    const okTurnsCount =
+                      typeof tr.okTurns === 'number'
+                        ? tr.okTurns
+                        : Math.max(0, totalTurns - (tr.failedTurns ?? 0));
+                    const ttsCallsCount = tr.ttsCalls ?? tr.ttsCallsUsed ?? 0;
+                    const isCacheHit = Boolean(tr.cacheHit ?? tr.fromCache);
+                    const errText =
+                      tr.error ||
+                      (Array.isArray(tr.failureReasons) && tr.failureReasons.length > 0
+                        ? tr.failureReasons.join('; ')
+                        : undefined);
                     return (
                       <div
                         key={tr.speakerId}
@@ -6175,8 +6244,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                           <span className="font-mono text-[10px]">{tr.voiceId}</span>
                         </div>
                         <div className="text-[10.5px]">
-                          Реплик: {tr.okTurns}/{tr.turnsCount} ok · TTS: {tr.ttsCalls}
-                          {tr.cacheHit ? ' (кэш)' : ''}
+                          Реплик: {okTurnsCount}/{totalTurns} ok · TTS: {ttsCallsCount}
+                          {isCacheHit ? ' (кэш)' : ''}
                         </div>
                         {tr.identityQa && (
                           <div className="text-[10.5px]">
@@ -6185,7 +6254,12 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                             {tr.identityQa.explanationRu}
                           </div>
                         )}
-                        {tr.error && <div className="text-[10.5px] font-semibold">⚠ {tr.error}</div>}
+                        {errText && <div className="text-[10.5px] font-semibold">⚠ {errText}</div>}
+                        {Array.isArray(tr.warnings) && tr.warnings.length > 0 && (
+                          <div className="text-[10px] text-amber-800">
+                            Предупреждения QA ({tr.warnings.length}): {tr.warnings.slice(0, 2).join('; ')}
+                          </div>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleRegenerateVoiceLockSpeaker(tr.speakerId)}

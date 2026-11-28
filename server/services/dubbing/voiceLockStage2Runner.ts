@@ -23,9 +23,9 @@ import { AZIZ_VOICE_LOCK_M2, VERONIKA_VOICE_LOCK_F1 } from "../../../src/data/vo
 import { DEFAULT_PRONUNCIATION_DICTIONARY } from "../../../src/utils/pronunciationDictionary.ts";
 import { buildWav24k, PCM_SAMPLE_RATE } from "./batchAudioSlicer.ts";
 import {
-  measureIntegratedLufsPcm,
+  applyMasterTruePeakPassFfmpeg,
+  MASTER_TRUE_PEAK_CEILING_DBTP,
   measurePeakDbfsPcm,
-  measureTruePeakDbfsPcm,
 } from "./loudnessLeveler.ts";
 import {
   type BatchInputTurn,
@@ -90,7 +90,8 @@ function escapeMd(s: string | undefined | null): string {
 
 export async function runVoiceLockStage2ControlDubbing(
   ai: GoogleGenAI,
-  assembleMasterPcm: AssembleMasterPcmFn
+  assembleMasterPcm: AssembleMasterPcmFn,
+  totalVideoDurationSecOverride?: number
 ): Promise<{
   ok: boolean;
   overallSuccess: boolean;
@@ -139,9 +140,16 @@ export async function runVoiceLockStage2ControlDubbing(
     throw new Error(`Ошибка разбора фикстуры Tiggo 8: ${parsed.errors.map((e) => e.message).join("; ")}`);
   }
 
-  const totalVideoDurationSec = Math.max(
+  const lastTurnEndSec = Math.max(
     ...parsed.turns.map((t) => Number(t.endSec) || 0),
     0
+  );
+  // Real Tiggo 8 video duration is 523.00s (08:43); pad silence tail after last turn (512s -> 523s).
+  const totalVideoDurationSec = Math.max(
+    typeof totalVideoDurationSecOverride === "number" && Number.isFinite(totalVideoDurationSecOverride)
+      ? totalVideoDurationSecOverride
+      : 523,
+    lastTurnEndSec
   );
 
   const turns: BatchInputTurn[] = parsed.turns.map((t, idx) => {
@@ -258,12 +266,19 @@ export async function runVoiceLockStage2ControlDubbing(
     PCM_SAMPLE_RATE
   );
 
-  const masterWavBuffer = buildWav24k(assembled.masterPcm);
+  const mastered = applyMasterTruePeakPassFfmpeg(assembled.masterPcm, {
+    sampleRate: PCM_SAMPLE_RATE,
+    targetLufs: -18.0,
+    targetTruePeakDbtp: MASTER_TRUE_PEAK_CEILING_DBTP,
+    exactDurationSec: totalVideoDurationSec,
+  });
+
+  const masterWavBuffer = buildWav24k(mastered.pcm);
   fs.writeFileSync(masterPath, masterWavBuffer);
 
-  const masterLufs = measureIntegratedLufsPcm(assembled.masterPcm, PCM_SAMPLE_RATE);
-  const masterSamplePeak = measurePeakDbfsPcm(assembled.masterPcm);
-  const masterTruePeak = measureTruePeakDbfsPcm(assembled.masterPcm);
+  const masterLufs = mastered.metricsAfter.integratedLufs;
+  const masterSamplePeak = measurePeakDbfsPcm(mastered.pcm);
+  const masterTruePeak = mastered.metricsAfter.truePeakDbtp;
 
   // Audit observed payloads to prove NO Charon/Kore/kie/multiSpeaker were used
   const charonOrKoreUsed = observedPayloads.some((o) => {
@@ -371,7 +386,7 @@ export async function runVoiceLockStage2ControlDubbing(
 
   lines.push("## 4. Громкость (LUFS) и True Peak");
   lines.push("");
-  lines.push(`- **Мастер-дорожка (\`tiggo8-M2-F1-master.wav\`):** длительность **${fmtNum(assembled.totalDurationSec, 2)} с**, integrated loudness = **${fmtNum(masterLufs, 2)} LUFS**, sample peak = **${fmtNum(masterSamplePeak, 2)} dBFS**, true peak (4×) = **${fmtNum(masterTruePeak, 2)} dBFS**`);
+  lines.push(`- **Мастер-дорожка (\`tiggo8-M2-F1-master.wav\`):** длительность **${fmtNum(mastered.metricsAfter.durationSec, 2)} с**, integrated loudness (ffmpeg loudnorm) = **${fmtNum(masterLufs, 2)} LUFS**, sample peak = **${fmtNum(masterSamplePeak, 2)} dBFS**, True Peak (стандартный ffmpeg loudnorm/ebur128) = **${fmtNum(masterTruePeak, 2)} dBTP**`);
   lines.push(`- **Обычные реплики (цель -18 LUFS):** ${regularLufs.length} шт., среднее = **${fmtNum(regularLufsAvg, 2)} LUFS** (мин ${regularLufs.length ? fmtNum(Math.min(...regularLufs), 2) : "—"}, макс ${regularLufs.length ? fmtNum(Math.max(...regularLufs), 2) : "—"})`);
   lines.push(`- **Тихие реплики \`softly\` (цель -21 LUFS):** ${softlyLufs.length} шт., среднее = **${fmtNum(softlyLufsAvg, 2)} LUFS**`);
   lines.push(`- **Максимальный True Peak среди всех клипов:** **${fmtNum(maxTruePeakTurn, 2)} dBFS** (${maxTruePeakTurn <= -0.95 ? "✅ ≤ -1.0 dBFS" : "⚠ превышен -1.0 dBFS"})`);
