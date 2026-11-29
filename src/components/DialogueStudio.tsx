@@ -1,5 +1,12 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { VoiceProfile, DialogueTurn, AmbientSoundscape, SoundCueType, AudioSegmentCue } from '../types/podcast';
+import {
+  VoiceProfile,
+  DialogueTurn,
+  AmbientSoundscape,
+  SoundCueType,
+  AudioSegmentCue,
+  MuxLoudnessReport,
+} from '../types/podcast';
 import { authFetch } from '../utils/authFetch';
 import { getVoicePreviewUrl } from '../data/voicePreviews';
 import { AMBIENT_SOUNDSCAPES } from '../data/ambientSoundscapes';
@@ -82,6 +89,7 @@ import {
   validateVoiceLockSpeakerPair,
   applyVoiceLockToggleToSpeakersAndTurns,
   resolveVoicesForImportedScript,
+  computeShortTurnInfo,
 } from '../utils/voiceLockClientHelpers';
 import {
   saveDialogueSubBlockBatch,
@@ -698,6 +706,28 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
   );
   const [cachedTurnsInDbCount, setCachedTurnsInDbCount] = useState<number>(0);
   const [isRestitchingFromCache, setIsRestitchingFromCache] = useState<boolean>(false);
+
+  // Part 3: Selective Voice Lock turn regeneration (1 or multiple turns of ONE speaker)
+  const [selectedVoiceLockTurnIds, setSelectedVoiceLockTurnIds] = useState<string[]>([]);
+  const [isRegeneratingSelectedTurns, setIsRegeneratingSelectedTurns] = useState<boolean>(false);
+  const [regeneratingVoiceLockTurnId, setRegeneratingVoiceLockTurnId] = useState<string | null>(null);
+
+  // Part 5: Short-turn expansion suggestions (2 options to choose from, never auto-replaces)
+  const [suggestingLongerTurnId, setSuggestingLongerTurnId] = useState<string | null>(null);
+  const [longerSuggestionsByTurnId, setLongerSuggestionsByTurnId] = useState<
+    Record<
+      string,
+      {
+        options: [string, string];
+        currentSyllables: number;
+        targetAdditionalSyllables: number;
+        targetTotalSyllables: number;
+      }
+    >
+  >({});
+
+  // Part 6: Measured MP4 loudness metrics returned by ffmpeg two-pass loudnorm pipeline
+  const [muxLoudnessReport, setMuxLoudnessReport] = useState<MuxLoudnessReport | null>(null);
 
   // Convert masterAudioBase64 to an Object URL so 10-15 min (>25 MB) WAV files play smoothly without data: URI limits
   useEffect(() => {
@@ -2915,6 +2945,10 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
               generationMode: matched.generationMode ?? 'voice_lock',
               lufsBefore: matched.lufsBefore ?? pt.lufsBefore,
               lufsAfter: matched.lufsAfter ?? pt.lufsAfter,
+              listenFlag: matched.listenFlag ?? false,
+              listenReasons: matched.listenReasons ?? [],
+              acousticMetrics: matched.acousticMetrics,
+              endedEarlierBySec: matched.endedEarlierBySec,
             }
           : pt;
       })
@@ -3100,6 +3134,265 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     }
   };
 
+  // Part 3: Toggle turn checkbox selection for selective Voice Lock regeneration (strictly ONE speaker at a time)
+  const handleToggleVoiceLockTurnSelect = (turn: DialogueTurn) => {
+    const turnSpeaker = turn.speakerId || 'HOST_1';
+    setSelectedVoiceLockTurnIds((prev) => {
+      if (prev.includes(turn.id)) {
+        return prev.filter((id) => id !== turn.id);
+      }
+      if (prev.length > 0) {
+        const firstSelected = turns.find((t) => t.id === prev[0]);
+        const firstSpeaker = firstSelected?.speakerId || 'HOST_1';
+        if (firstSpeaker !== turnSpeaker) {
+          setDialogueNotice(
+            `Для точечной перегенерации выбирайте реплики одного ведущего. Выбор переключён на «${turn.speakerName}».`
+          );
+          return [turn.id];
+        }
+      }
+      return [...prev, turn.id];
+    });
+  };
+
+  // Part 3: Selective Voice Lock regeneration for 1 or multiple turns of ONE speaker (EXACTLY 1 TTS call, same voice_...)
+  const handleRegenerateSelectedVoiceLockTurns = async (
+    targetTurnIds: string[],
+    singleTurnId?: string
+  ) => {
+    const cleanIds = Array.from(new Set(targetTurnIds.filter(Boolean)));
+    if (cleanIds.length === 0) return;
+
+    const selectedTurns = turns.filter((t) => cleanIds.includes(t.id));
+    if (selectedTurns.length === 0) return;
+
+    const distinctSpeakers = new Set(selectedTurns.map((t) => t.speakerId || 'HOST_1'));
+    if (distinctSpeakers.size > 1) {
+      setDialogueNotice('Выберите реплики только одного ведущего для точечной перегенерации.');
+      return;
+    }
+    const targetSpeakerId = selectedTurns[0].speakerId || 'HOST_1';
+
+    setIsRegeneratingSelectedTurns(true);
+    if (singleTurnId) setRegeneratingVoiceLockTurnId(singleTurnId);
+
+    try {
+      const host1VoicePayload = {
+        voiceId: speaker1Profile?.voiceId || speaker1Profile?.id || 'voice_din40bswsfcy',
+        voiceType: speaker1Profile?.voiceType,
+        identityVersion: speaker1Profile?.identityVersion,
+        name: speaker1Name,
+        speakerName: speaker1Name,
+        baseVoice: speaker1Profile?.baseVoice || (speaker1Gender === 'male' ? 'Charon' : 'Kore'),
+        gender: speaker1Gender,
+        baseStyle: speaker1BaseStyle,
+        tempo: speaker1Tempo,
+      };
+      const host2VoicePayload = {
+        voiceId: speaker2Profile?.voiceId || speaker2Profile?.id || 'voice_jobdfz42xizz',
+        voiceType: speaker2Profile?.voiceType,
+        identityVersion: speaker2Profile?.identityVersion,
+        name: speaker2Name,
+        speakerName: speaker2Name,
+        baseVoice: speaker2Profile?.baseVoice || (speaker2Gender === 'female' ? 'Kore' : 'Charon'),
+        gender: speaker2Gender,
+        baseStyle: speaker2BaseStyle,
+        tempo: speaker2Tempo,
+        timbre: speaker2Timbre || speaker2Profile?.timbre,
+      };
+
+      // Send up to 6 existing non-selected clips of this speaker for acoustic baseline & voice verification
+      const existingSpeakerClips: Record<string, { audioBase64?: string; lufsBefore?: number | null }> = {};
+      const selectedSet = new Set(cleanIds);
+      let refCount = 0;
+      for (const st of synthesizedTurns) {
+        if (refCount >= 6) break;
+        if ((st.speakerId || 'HOST_1') !== targetSpeakerId) continue;
+        if (selectedSet.has(st.id)) continue;
+        if (st.audioBase64 && st.audioBase64.length > 64) {
+          existingSpeakerClips[st.id] = {
+            audioBase64: st.audioBase64,
+            lufsBefore: st.lufsBefore ?? null,
+          };
+          refCount++;
+        }
+      }
+
+      // Strip audioBase64 from turns payload so request stays compact
+      const lightweightTurns = turns.map(({ audioBase64: _a, ...rest }) => rest);
+
+      setDialogueNotice(
+        `🔒 Точечная перегенерация ${cleanIds.length} репл. (${selectedTurns[0].speakerName}) тем же постоянным голосом (1 вызов TTS с соседним контекстом)…`
+      );
+
+      const res = await authFetch('/api/podcast/voice-lock/regenerate-turns', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          turns: lightweightTurns,
+          targetTurnIds: cleanIds,
+          host1Voice: host1VoicePayload,
+          host2Voice: host2VoicePayload,
+          existingSpeakerClips,
+          useDeliveryEmotions,
+          pronunciationDictionary,
+        }),
+      });
+
+      if (!res.ok) {
+        throw new Error(await readHttpErrorMessage(res, 'Ошибка точечной перегенерации Voice Lock'));
+      }
+
+      const data = await res.json();
+      if (typeof data.creditsRemaining === 'number') {
+        syncCredits(data.creditsRemaining);
+      }
+
+      const replacedById = new Map<string, any>();
+      const rejectedReasons: string[] = [];
+      for (const item of data.results || []) {
+        if (item.replaced && item.turn) {
+          replacedById.set(item.turnId, item.turn);
+        } else if (item.keptOldClip) {
+          rejectedReasons.push(`${item.turnId}: ${item.rejectReason || 'не прошло проверку QA'}`);
+        }
+      }
+
+      if (replacedById.size > 0) {
+        const baseList: DialogueTurn[] = turns.map((t) => {
+          const existingSynth = synthesizedTurns.find((st) => st.id === t.id);
+          return existingSynth ? { ...t, ...existingSynth, text: t.text } : t;
+        });
+        const mergedTurns = baseList.map((t) => {
+          const updated = replacedById.get(t.id);
+          return updated ? { ...t, ...updated, text: t.text } : t;
+        });
+
+        const effectiveVideoDurationSec = Math.max(
+          Number(totalVideoDurationSec) || 0,
+          ...turns.map((t: any) => Number(t.endSec) || 0),
+          ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
+        );
+        const effectiveMode =
+          studioSourceMode === 'verbatim' || turns.some((t) => typeof t.startSec === 'number')
+            ? 'time_aligned'
+            : masterAudioMode;
+
+        const stitchable = mergedTurns.filter(
+          (t) => typeof t.audioBase64 === 'string' && t.audioBase64.length > 0
+        );
+        if (stitchable.length > 0) {
+          const stitchData = stitchDialogueTurnsClient({
+            turns: mergedTurns,
+            masterAudioMode: effectiveMode,
+            totalVideoDurationSec: effectiveVideoDurationSec,
+          });
+          setMasterAudioBase64(stitchData.masterAudioBase64);
+          setTotalDuration(stitchData.totalDurationSeconds || 0);
+          setSynthesizedTurns(stitchData.turns);
+          if (stitchData.srtSubtitles) setSrtSubtitles(stitchData.srtSubtitles);
+        } else {
+          setSynthesizedTurns(mergedTurns);
+        }
+
+        setTurns((prev) =>
+          prev.map((pt) => {
+            const updated = replacedById.get(pt.id);
+            return updated
+              ? {
+                  ...pt,
+                  voiceId: updated.voiceId ?? pt.voiceId,
+                  voiceType: updated.voiceType ?? pt.voiceType,
+                  baseVoice: updated.baseVoice ?? pt.baseVoice,
+                  originalDurationSec: updated.originalDurationSec ?? pt.originalDurationSec,
+                  dubbedDurationSec: updated.dubbedDurationSec ?? pt.dubbedDurationSec,
+                  syncStatus: updated.syncStatus ?? pt.syncStatus,
+                  qa: updated.qa ?? pt.qa,
+                  qaReason: updated.qaReason,
+                  slicingMethod: updated.slicingMethod ?? pt.slicingMethod,
+                  shiftedStartBySec: updated.shiftedStartBySec ?? pt.shiftedStartBySec,
+                  needsShorten: updated.needsShorten ?? pt.needsShorten,
+                  lufsBefore: updated.lufsBefore ?? pt.lufsBefore,
+                  lufsAfter: updated.lufsAfter ?? pt.lufsAfter,
+                  listenFlag: updated.listenFlag ?? false,
+                  listenReasons: updated.listenReasons ?? [],
+                  acousticMetrics: updated.acousticMetrics,
+                  endedEarlierBySec: updated.endedEarlierBySec,
+                }
+              : pt;
+          })
+        );
+      }
+
+      setSelectedVoiceLockTurnIds([]);
+
+      if (rejectedReasons.length > 0 && replacedById.size > 0) {
+        setDialogueNotice(
+          `⚠️ Обновлено реплик: ${replacedById.size}. Оставлены прежние клипы (${rejectedReasons.length}): ${rejectedReasons.join(' | ')}`
+        );
+      } else if (rejectedReasons.length > 0) {
+        setDialogueNotice(
+          `⚠️ Новый дубль отклонён, прежний клип сохранён: ${rejectedReasons.join(' | ')}`
+        );
+      } else {
+        setDialogueNotice(
+          `✅ Точечно обновлено реплик: ${replacedById.size} (1 вызов TTS · голос ${data.voiceId}). Остальные клипы не тронуты.`
+        );
+      }
+    } catch (e: any) {
+      setDialogueNotice(`Ошибка точечной перегенерации Voice Lock: ${e.message}`);
+    } finally {
+      setIsRegeneratingSelectedTurns(false);
+      setRegeneratingVoiceLockTurnId(null);
+    }
+  };
+
+  // Part 5: Ask Gemini for 2 naturally longer Uzbek phrasings (NO automatic replacement)
+  const handleSuggestLongerTurn = async (
+    turn: DialogueTurn,
+    endedEarlierBySec: number,
+    dubbedDurationSec?: number,
+    targetAdditionalSyllables?: number
+  ) => {
+    if (!turn.text.trim()) return;
+    setSuggestingLongerTurnId(turn.id);
+    try {
+      const res = await authFetch('/api/podcast/suggest-longer-turn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          originalTextRu: turn.originalTextRu || turn.originalText || '',
+          currentUzbekText: turn.text,
+          endedEarlierBySec,
+          dubbedDurationSec,
+          targetAdditionalSyllables,
+          speakerGender:
+            turn.speakerGender || (turn.speakerId === 'HOST_1' ? speaker1Gender : speaker2Gender),
+          intonationRu: turn.intonationRu || turn.emotion || '',
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(await readHttpErrorMessage(res, 'Не удалось предложить длинные варианты'));
+      }
+      const data = await res.json();
+      if (Array.isArray(data.options) && data.options.length >= 2) {
+        setLongerSuggestionsByTurnId((prev) => ({
+          ...prev,
+          [turn.id]: {
+            options: [String(data.options[0]), String(data.options[1])],
+            currentSyllables: Number(data.currentSyllables) || 0,
+            targetAdditionalSyllables: Number(data.targetAdditionalSyllables) || 0,
+            targetTotalSyllables: Number(data.targetTotalSyllables) || 0,
+          },
+        }));
+      }
+    } catch (e: any) {
+      setDialogueNotice(`Ошибка подбора вариантов длиннее: ${e.message}`);
+    } finally {
+      setSuggestingLongerTurnId(null);
+    }
+  };
+
   // Re-synthesize a SINGLE turn (normal, "Быстрее" fast-pace without rewriting text, or manual "Короче") and re-stitch master audio
   const handleResynthesizeSingleTurn = async (
     turn: DialogueTurn,
@@ -3107,9 +3400,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
   ) => {
     if (!turn.text.trim()) return;
     if (voiceLockMode) {
-      setDialogueNotice(
-        'В режиме Voice Lock нельзя перегенерировать одну реплику отдельно — используйте «Перегенерировать весь трек этого ведущего (1 запрос)».'
-      );
+      await handleRegenerateSelectedVoiceLockTurns([turn.id], turn.id);
       return;
     }
     const isShortening = Boolean(options?.forceRephraseShorter);
@@ -3586,13 +3877,25 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       }
 
       const data = await res.json();
+      if (data.loudnessReport) {
+        setMuxLoudnessReport(data.loudnessReport);
+      }
       if (data.downloadUrl) {
         setMuxedVideoDownloadUrl(data.downloadUrl);
         const a = document.createElement('a');
         a.href = data.downloadUrl;
         a.download = `uzbek-dubbing-${Date.now()}.mp4`;
         a.click();
-        setDialogueNotice('✅ Готовое видео MP4 с узбекским дубляжом успешно собрано и скачивается!');
+        const lr = data.loudnessReport as MuxLoudnessReport | undefined;
+        const loudnessSummary =
+          lr && typeof lr.finalLufs === 'number'
+            ? ` (итог: ${lr.finalLufs.toFixed(1)} LUFS · True Peak ${
+                typeof lr.finalTruePeakDbtp === 'number' ? lr.finalTruePeakDbtp.toFixed(1) : '—'
+              } dBTP)`
+            : '';
+        setDialogueNotice(
+          `✅ Готовое видео MP4 с узбекским дубляжом успешно собрано и скачивается!${loudnessSummary}`
+        );
       }
     } catch (e: any) {
       setDialogueNotice(`Ошибка сборки MP4: ${e.message}`);
@@ -6005,6 +6308,41 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                 </p>
               </div>
             ) : null}
+            {/* Part 3: Batch Selective Regeneration Bar (Voice Lock ON + >=1 selected turns of ONE speaker) */}
+            {voiceLockMode && selectedVoiceLockTurnIds.length > 0 && (
+              <div className="sticky top-2 z-10 p-3 rounded-2xl bg-[#0E7C86] text-white shadow-md flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold flex items-center gap-2">
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>
+                    Отмечено реплик одного ведущего: <strong>{selectedVoiceLockTurnIds.length}</strong> (1 запрос TTS, тем же постоянным голосом)
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleRegenerateSelectedVoiceLockTurns(selectedVoiceLockTurnIds)}
+                    disabled={isRegeneratingSelectedTurns || isSynthesizing || regeneratingSpeakerId !== null}
+                    className="btn-pill bg-white text-[#0A5A62] hover:bg-[#FAF8F3] text-xs font-bold px-3.5 py-1.5 flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRegeneratingSelectedTurns ? 'animate-spin' : ''}`} />
+                    <span>
+                      {isRegeneratingSelectedTurns
+                        ? 'Перегенерация отмеченных…'
+                        : `Перегенерировать отмеченные (${selectedVoiceLockTurnIds.length})`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedVoiceLockTurnIds([])}
+                    disabled={isRegeneratingSelectedTurns}
+                    className="btn-pill bg-white/15 hover:bg-white/25 text-white text-xs px-2.5 py-1.5 cursor-pointer"
+                  >
+                    Сбросить
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="space-y-3 pt-1">
               {turns.map((turn, index) => {
                 const isHost1 = turn.speakerId === 'HOST_1';
@@ -6013,6 +6351,29 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                 const turnAudio = synthTurn?.audioBase64;
                 const isTurnPlaying = playingTurnId === turn.id;
                 const isResynthesizingThis = resynthesizingTurnId === turn.id;
+                const isSelectedForVoiceLockRegen = selectedVoiceLockTurnIds.includes(turn.id);
+                const isRegenThisVoiceLockTurn = regeneratingVoiceLockTurnId === turn.id;
+
+                const effDubDurForShort =
+                  synthTurn?.dubbedDurationSec ??
+                  turn.dubbedDurationSec ??
+                  synthTurn?.durationSeconds;
+                const effShiftForShort =
+                  synthTurn?.shiftedStartBySec ?? turn.shiftedStartBySec;
+                const shortTurnInfo = computeShortTurnInfo({
+                  startSec: turn.startSec,
+                  endSec: turn.endSec,
+                  dubbedDurationSec: effDubDurForShort,
+                  shiftedStartBySec: effShiftForShort,
+                  text: turn.text,
+                });
+                const effEndedEarlierBySec =
+                  shortTurnInfo?.endedEarlierBySec ??
+                  synthTurn?.endedEarlierBySec ??
+                  turn.endedEarlierBySec;
+                const isShortTurn =
+                  typeof effEndedEarlierBySec === 'number' && effEndedEarlierBySec >= 1.5;
+                const longerSuggestion = longerSuggestionsByTurnId[turn.id];
 
                 return (
                   <div
@@ -6020,6 +6381,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                     className={`p-4 rounded-2xl border transition-all ${
                       isCurrentlyActive
                         ? 'border-[#0E7C86] bg-[rgba(14,124,134,0.06)] shadow-sm'
+                        : isSelectedForVoiceLockRegen
+                        ? 'border-[#0E7C86] bg-[rgba(14,124,134,0.04)] shadow-xs'
                         : isHost1
                         ? 'bg-white border-[rgba(22,21,17,0.14)] border-l-4 border-l-[#0E7C86] shadow-xs'
                         : 'bg-[#FAF8F3] border-[rgba(22,21,17,0.14)] border-l-4 border-l-[#C4552D] shadow-xs'
@@ -6027,6 +6390,16 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                       <div className="flex flex-wrap items-center gap-2">
+                        {voiceLockMode && (
+                          <input
+                            type="checkbox"
+                            checked={isSelectedForVoiceLockRegen}
+                            onChange={() => handleToggleVoiceLockTurnSelect(turn)}
+                            disabled={isRegeneratingSelectedTurns || isSynthesizing}
+                            className="w-4 h-4 accent-[#0E7C86] rounded cursor-pointer"
+                            title="Отметить реплику для точечной перегенерации (один ведущий, 1 вызов TTS)"
+                          />
+                        )}
                         <button
                           onClick={() => toggleTurnSpeaker(turn.id)}
                           className={`btn-pill text-xs py-1 px-3 flex items-center gap-1.5 cursor-pointer font-bold transition-all shadow-xs ${
@@ -6219,9 +6592,32 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                                 </span>
                               )}
 
-                              {effQa === 'failed' && effQaReason && (
+                                {effQa === 'failed' && effQaReason && (
                                 <span className="text-[10.5px] text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-lg">
                                   ⚠ {effQaReason}
+                                </span>
+                              )}
+
+                              {/* Part 4: Per-turn acoustic outlier warning («🎧 послушать», NOT a failure) */}
+                              {Boolean(synthTurn?.listenFlag ?? turn.listenFlag) && (
+                                <span
+                                  className="font-mono text-[10.5px] font-bold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-400"
+                                  title={
+                                    ((synthTurn?.listenReasons?.length ? synthTurn.listenReasons : turn.listenReasons) || []).join(' · ') ||
+                                    'Отклонение акустики реплики от медианы ведущего (высота / громкость / тембр)'
+                                  }
+                                >
+                                  🎧 послушать
+                                </span>
+                              )}
+
+                              {/* Part 5: Short-turn badge («UZ кончается раньше на X с») */}
+                              {isShortTurn && typeof effEndedEarlierBySec === 'number' && (
+                                <span
+                                  className="font-mono text-[10.5px] font-semibold px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-900 border border-sky-300"
+                                  title={`Узбекская реплика заканчивается раньше русского окна на ${effEndedEarlierBySec.toFixed(1)} с`}
+                                >
+                                  UZ кончается раньше на {effEndedEarlierBySec.toFixed(1)} с
                                 </span>
                               )}
                             </>
@@ -6241,32 +6637,82 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                           </button>
                         )}
 
-                        {voiceLockMode ? (
+                        {/* Part 5: «Предложить длиннее» button (returns 2 options, never auto-replaces) */}
+                        {isShortTurn && typeof effEndedEarlierBySec === 'number' && (
                           <button
                             type="button"
                             onClick={() =>
-                              handleRegenerateVoiceLockSpeaker(turn.speakerId || 'HOST_1')
+                              handleSuggestLongerTurn(
+                                turn,
+                                effEndedEarlierBySec,
+                                effDubDurForShort,
+                                shortTurnInfo?.targetAdditionalSyllables
+                              )
                             }
-                            disabled={
-                              regeneratingSpeakerId !== null ||
-                              isSynthesizing
-                            }
-                            className="btn-pill btn-ghost text-[10.5px] py-1 px-2.5 flex items-center gap-1 cursor-pointer border border-[#0E7C86]/40 text-[#0A5A62] hover:bg-[#0E7C86] hover:text-white transition-all"
-                            title="В режиме Voice Lock перегенерируется весь трек этого ведущего одним запросом TTS (без смены голоса)"
+                            disabled={suggestingLongerTurnId === turn.id}
+                            className="btn-pill btn-ghost text-[10.5px] py-1 px-2.5 flex items-center gap-1 cursor-pointer border border-sky-500/45 text-sky-900 hover:bg-sky-600 hover:text-white transition-all"
+                            title="Предложить 2 более развёрнутых варианта того же смысла без новых фактов"
                           >
-                            <RefreshCw
-                              className={`w-3 h-3 ${
-                                regeneratingSpeakerId === (turn.speakerId || 'HOST_1')
-                                  ? 'animate-spin'
-                                  : ''
-                              }`}
-                            />
+                            <Wand2 className={`w-3 h-3 ${suggestingLongerTurnId === turn.id ? 'animate-spin' : ''}`} />
                             <span>
-                              {regeneratingSpeakerId === (turn.speakerId || 'HOST_1')
-                                ? 'Перегенерация трека...'
-                                : 'Перегенерировать весь трек этого ведущего (1 запрос)'}
+                              {suggestingLongerTurnId === turn.id ? 'Подбор…' : 'Предложить длиннее'}
                             </span>
                           </button>
+                        )}
+
+                        {voiceLockMode ? (
+                          <>
+                            {/* Part 3: Selective single-turn regeneration with the SAME persistent voice */}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleRegenerateSelectedVoiceLockTurns([turn.id], turn.id)
+                              }
+                              disabled={
+                                isRegeneratingSelectedTurns ||
+                                regeneratingSpeakerId !== null ||
+                                isSynthesizing
+                              }
+                              className="btn-pill btn-ghost text-[10.5px] py-1 px-2.5 flex items-center gap-1 cursor-pointer border border-[#0E7C86]/50 bg-[#0E7C86]/8 text-[#0A5A62] hover:bg-[#0E7C86] hover:text-white transition-all"
+                              title="Перегенерировать только эту реплику тем же постоянным голосом (1 запрос TTS с соседними репликами этого ведущего как контекст)"
+                            >
+                              <RefreshCw
+                                className={`w-3 h-3 ${isRegenThisVoiceLockTurn ? 'animate-spin' : ''}`}
+                              />
+                              <span>
+                                {isRegenThisVoiceLockTurn
+                                  ? 'Перегенерация…'
+                                  : 'Перегенерировать реплику (тот же голос)'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleRegenerateVoiceLockSpeaker(turn.speakerId || 'HOST_1')
+                              }
+                              disabled={
+                                regeneratingSpeakerId !== null ||
+                                isRegeneratingSelectedTurns ||
+                                isSynthesizing
+                              }
+                              className="btn-pill btn-ghost text-[10.5px] py-1 px-2.5 flex items-center gap-1 cursor-pointer border border-[#0E7C86]/35 text-[#0A5A62] hover:bg-[#0E7C86] hover:text-white transition-all"
+                              title="В режиме Voice Lock перегенерируется весь трек этого ведущего одним запросом TTS (без смены голоса)"
+                            >
+                              <RefreshCw
+                                className={`w-3 h-3 ${
+                                  regeneratingSpeakerId === (turn.speakerId || 'HOST_1')
+                                    ? 'animate-spin'
+                                    : ''
+                                }`}
+                              />
+                              <span>
+                                {regeneratingSpeakerId === (turn.speakerId || 'HOST_1')
+                                  ? 'Перегенерация трека...'
+                                  : 'Весь трек ведущего'}
+                              </span>
+                            </button>
+                          </>
                         ) : (
                           <>
                             {/* Button: "Быстрее" (1 TTS call with fast pace hint, NO text rewrite) */}
@@ -6408,6 +6854,63 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                       }`}
                       placeholder="Перевод реплики 1:1 на узбекском языке..."
                     />
+
+                    {/* Part 5: 2 selectable longer options (never auto-replaces) */}
+                    {longerSuggestion && (
+                      <div className="mt-2.5 p-3 rounded-xl bg-sky-50/90 border border-sky-300 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[10.5px] font-bold text-sky-950">
+                            Варианты длиннее (сейчас {longerSuggestion.currentSyllables} сл. → цель ~{longerSuggestion.targetTotalSyllables} сл., +{longerSuggestion.targetAdditionalSyllables} сл.):
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLongerSuggestionsByTurnId((prev) => {
+                                const next = { ...prev };
+                                delete next[turn.id];
+                                return next;
+                              })
+                            }
+                            className="text-sky-800 hover:text-sky-950 p-0.5 cursor-pointer"
+                            title="Закрыть варианты"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <div className="space-y-1.5">
+                          {longerSuggestion.options.map((opt, optIdx) => (
+                            <div
+                              key={optIdx}
+                              className="p-2.5 rounded-lg bg-white border border-sky-200 flex items-start justify-between gap-2"
+                            >
+                              <p className="text-xs text-[#161511] leading-relaxed">
+                                <span className="font-mono font-bold text-sky-800 mr-1.5">
+                                  #{optIdx + 1}
+                                </span>
+                                {opt}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  updateTurnText(turn.id, opt);
+                                  setLongerSuggestionsByTurnId((prev) => {
+                                    const next = { ...prev };
+                                    delete next[turn.id];
+                                    return next;
+                                  });
+                                  setDialogueNotice(
+                                    `Подставлен вариант #${optIdx + 1} для реплики #${index + 1}. При необходимости нажмите «Перегенерировать реплику (тот же голос)».`
+                                  );
+                                }}
+                                className="btn-pill bg-sky-600 hover:bg-sky-700 text-white text-[10.5px] font-bold px-2.5 py-1 shrink-0 cursor-pointer"
+                              >
+                                Выбрать
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Strictly Documented Gemini 3.8 TTS Tags ONLY (<laugh>, <sigh>, <short pause>, <breath>, <cough>) */}
                     <div className="flex flex-wrap items-center gap-1.5 mt-2 pt-1 text-[11px]">
@@ -6926,6 +7429,57 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                         : '🎬 Скачать Видео MP4 (Сначала загрузите видео в 01)'}
                     </span>
                   </button>
+
+                  {/* Part 6: Measured MP4 Loudness Report (LUFS voice, orig non-speech, orig under speech, final + True Peak) */}
+                  {muxLoudnessReport && (
+                    <div className="p-3 rounded-xl bg-[#FAF8F3] border border-[rgba(14,124,134,0.28)] space-y-1.5 text-[11px]">
+                      <div className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#0A5A62]">
+                        Громкость финального MP4 (2-pass loudnorm · переходы {muxLoudnessReport.duckTransitionMs} мс)
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 font-mono text-[10.5px] text-[#161511]">
+                        <div className="bg-white rounded-lg px-2 py-1 border border-[rgba(22,21,17,0.08)]">
+                          Голос UZ:{' '}
+                          <strong>
+                            {typeof muxLoudnessReport.voiceLufs === 'number'
+                              ? `${muxLoudnessReport.voiceLufs.toFixed(1)} LUFS`
+                              : '—'}
+                          </strong>
+                        </div>
+                        <div className="bg-white rounded-lg px-2 py-1 border border-[rgba(22,21,17,0.08)]">
+                          Оригинал без речи:{' '}
+                          <strong>
+                            {typeof muxLoudnessReport.origNoSpeechLufs === 'number'
+                              ? `${muxLoudnessReport.origNoSpeechLufs.toFixed(1)} LUFS`
+                              : '—'}
+                          </strong>
+                        </div>
+                        <div className="bg-white rounded-lg px-2 py-1 border border-[rgba(22,21,17,0.08)]">
+                          Оригинал под речью:{' '}
+                          <strong>
+                            {typeof muxLoudnessReport.origUnderSpeechLufs === 'number'
+                              ? `${muxLoudnessReport.origUnderSpeechLufs.toFixed(1)} LUFS`
+                              : muxLoudnessReport.backgroundMode === 'mute_speech_keep_music' ||
+                                  muxLoudnessReport.backgroundMode === 'voice_only'
+                                ? '0% (тишина)'
+                                : '—'}
+                          </strong>
+                        </div>
+                        <div className="bg-white rounded-lg px-2 py-1 border border-emerald-500/30 text-emerald-900">
+                          Итог MP4:{' '}
+                          <strong>
+                            {typeof muxLoudnessReport.finalLufs === 'number'
+                              ? `${muxLoudnessReport.finalLufs.toFixed(1)} LUFS`
+                              : '—'}
+                          </strong>{' '}
+                          (TP{' '}
+                          {typeof muxLoudnessReport.finalTruePeakDbtp === 'number'
+                            ? `${muxLoudnessReport.finalTruePeakDbtp.toFixed(1)} dBTP`
+                            : '—'}
+                          )
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* 2. Download WAV Audio Track */}
                   <button

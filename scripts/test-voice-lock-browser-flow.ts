@@ -31,10 +31,12 @@
  */
 
 import assert from "assert";
+import crypto from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import http from "http";
+import { execFileSync } from "child_process";
 import express from "express";
 import { parseReadyScript, pickBuiltInVoiceForGender } from "../src/utils/readyScriptParser.ts";
 import {
@@ -48,6 +50,7 @@ import {
   validateVoiceLockSpeakerPair,
   applyVoiceLockToggleToSpeakersAndTurns,
   resolveVoicesForImportedScript,
+  computeShortTurnInfo,
 } from "../src/utils/voiceLockClientHelpers.ts";
 import {
   isStoredVoiceId,
@@ -57,9 +60,21 @@ import {
 } from "../server/services/dubbing/batchDialogueEngine.ts";
 import {
   setVoiceLockFakeFaultInjectorForTesting,
+  analyzeSpeakerTurnAcousticsAndOutliers,
+  buildContiguousTrackWindows,
 } from "../server/services/dubbing/voiceLockEngine.ts";
 import { createVoiceLockRouter } from "../server/services/dubbing/voiceLockJobStore.ts";
-import { buildWav24k } from "../server/services/dubbing/batchAudioSlicer.ts";
+import {
+  buildWav24k,
+  extractRawPcm24k,
+  trimSilenceEdgesPcm,
+  PCM_SAMPLE_RATE,
+} from "../server/services/dubbing/batchAudioSlicer.ts";
+import {
+  muxDubbedAudioWithVideoFile,
+  suggestLongerTurnOptionsViaLlm,
+} from "../server/services/verbatimStoryboardService.ts";
+import { resolveFfmpegPath } from "../server/utils/ffmpegBinary.ts";
 
 process.env.DUBBING_FAKE_TTS = "1";
 
@@ -444,8 +459,152 @@ async function runTests() {
         { headers: { Authorization: authUserA } }
       );
       assert.strictEqual(badJobIdRes.status, 400, "Invalid/traversal jobId must return 400");
-      console.log("✅ [7/7] Security: cross-user 403 & invalid jobId 400 verified");
+      console.log("✅ [7/10] Security: cross-user 403 & invalid jobId 400 verified");
       passed++;
+
+      // =========================================================================
+      // TEST 8 (Part 3): Selective 3-Turn Regeneration of ONE Speaker via HTTP
+      // - Exact 1 TTS call with the SAME persistent voiceId
+      // - Adjacent turns of that speaker included as context
+      // - All other 76 clips byte-for-byte identical (SHA-256)
+      // - Failed Identity QA keeps old clip and returns rejectReason
+      // - Mixed speakers rejected BEFORE TTS (0 TTS calls)
+      // =========================================================================
+      {
+        const sha256 = (s: string) => crypto.createHash("sha256").update(s || "").digest("hex");
+        const beforeHashes = new Map<string, string>();
+        for (const c of clips) beforeHashes.set(c.id, sha256(c.audioBase64));
+
+        // Pick 3 turns of Veronika (female speaker)
+        const femaleSpeakerId = sp1.gender === "female" ? "HOST_1" : "HOST_2";
+        const maleSpeakerId = femaleSpeakerId === "HOST_1" ? "HOST_2" : "HOST_1";
+        const femaleClips = clips.filter((c) => c.speakerId === femaleSpeakerId);
+        const maleClips = clips.filter((c) => c.speakerId === maleSpeakerId);
+        const targetIds = [femaleClips[3].id, femaleClips[10].id, femaleClips[20].id];
+
+        const existingSpeakerClips: Record<string, { audioBase64: string; lufsBefore?: number | null }> = {};
+        for (const fc of femaleClips.slice(0, 6)) {
+          if (!targetIds.includes(fc.id)) {
+            existingSpeakerClips[fc.id] = { audioBase64: fc.audioBase64, lufsBefore: fc.lufsBefore };
+          }
+        }
+
+        const lightweightTurns = staleTurns.map(({ audioBase64: _a, ...rest }: any) => rest);
+        observations.length = 0;
+
+        const regenRes = await fetchJsonChecked(
+          `${baseUrl}/api/podcast/voice-lock/regenerate-turns`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: authUserA,
+            },
+            body: JSON.stringify({
+              turns: lightweightTurns,
+              targetTurnIds: targetIds,
+              host1Voice,
+              host2Voice,
+              existingSpeakerClips,
+              useDeliveryEmotions: true,
+            }),
+          }
+        );
+
+        assert.strictEqual(regenRes.status, 200, `Selective regen failed: ${JSON.stringify(regenRes.json)}`);
+        assert.strictEqual(regenRes.json.ttsCallsUsed, 1, "Selective 3-turn regen must use EXACTLY 1 TTS call");
+        assert.strictEqual(regenRes.json.voiceId, VERONIKA_VOICE_LOCK_F1.id, "Must use same persistent voiceId");
+        assert.strictEqual(regenRes.json.replacedCount, 3, `Expected 3 replaced turns, got ${regenRes.json.replacedCount}`);
+        assert.strictEqual(regenRes.json.keptOldCount, 0);
+        assert.strictEqual(observations.length, 1, "Expected exactly 1 TTS payload observation");
+        assert(
+          regenRes.json.contextTurnIds.length > 3,
+          `Expected adjacent context turns included (>3), got ${regenRes.json.contextTurnIds.length}`
+        );
+
+        // Merge ONLY the 3 returned turns into clips -> ALL OTHER 76 clips must stay byte-for-byte identical
+        const returnedMap = new Map<string, any>();
+        for (const item of regenRes.json.results) {
+          assert.strictEqual(item.replaced, true);
+          assert.strictEqual(item.keptOldClip, false);
+          assert(typeof item.turn?.audioBase64 === "string" && item.turn.audioBase64.length > 100);
+          returnedMap.set(item.turnId, item.turn);
+        }
+        assert.strictEqual(returnedMap.size, 3);
+
+        const mergedAfterRegen = clips.map((c) => (returnedMap.has(c.id) ? { ...c, ...returnedMap.get(c.id) } : c));
+        let unchangedCount = 0;
+        let changedCount = 0;
+        for (const c of mergedAfterRegen) {
+          const prevHash = beforeHashes.get(c.id)!;
+          const nextHash = sha256(c.audioBase64);
+          if (targetIds.includes(c.id)) {
+            assert.notStrictEqual(prevHash, nextHash, `Selected turn ${c.id} should have newly generated audio`);
+            changedCount++;
+          } else {
+            assert.strictEqual(prevHash, nextHash, `Non-selected turn ${c.id} MUST remain byte-for-byte identical`);
+            unchangedCount++;
+          }
+        }
+        assert.strictEqual(changedCount, 3);
+        assert.strictEqual(unchangedCount, 76);
+
+        // Verify failed Identity QA keeps old clip & returns rejectReason
+        setVoiceLockFakeFaultInjectorForTesting(() => ({ failIdentityQa: true }));
+        const failQaRes = await fetchJsonChecked(
+          `${baseUrl}/api/podcast/voice-lock/regenerate-turns`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: authUserA,
+            },
+            body: JSON.stringify({
+              turns: lightweightTurns,
+              targetTurnIds: [targetIds[0]],
+              host1Voice,
+              host2Voice,
+              existingSpeakerClips,
+            }),
+          }
+        );
+        setVoiceLockFakeFaultInjectorForTesting(null);
+        assert.strictEqual(failQaRes.status, 200);
+        assert.strictEqual(failQaRes.json.replacedCount, 0, "Failed identity QA must NOT replace clip");
+        assert.strictEqual(failQaRes.json.keptOldCount, 1, "Failed identity QA must keep old clip");
+        assert.strictEqual(failQaRes.json.results[0].keptOldClip, true);
+        assert(
+          typeof failQaRes.json.results[0].rejectReason === "string" &&
+            failQaRes.json.results[0].rejectReason.length > 5,
+          "Must return explicit rejectReason"
+        );
+
+        // Verify mixed-speaker selection is rejected BEFORE TTS (0 TTS calls)
+        observations.length = 0;
+        const mixedRes = await fetchJsonChecked(
+          `${baseUrl}/api/podcast/voice-lock/regenerate-turns`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: authUserA,
+            },
+            body: JSON.stringify({
+              turns: lightweightTurns,
+              targetTurnIds: [femaleClips[0].id, maleClips[0].id],
+              host1Voice,
+              host2Voice,
+            }),
+          }
+        );
+        assert.strictEqual(mixedRes.status, 400, "Mixed speakers must be rejected with HTTP 400");
+        assert.strictEqual(observations.length, 0, "Mixed speakers must perform 0 TTS calls");
+
+        console.log(
+          `✅ [8/10] Selective 3-turn regen: 1 TTS call (${VERONIKA_VOICE_LOCK_F1.id}), context=${regenRes.json.contextTurnIds.length} turns, 3 updated & 76 byte-for-byte identical, keep-old-on-QA-fail verified`
+        );
+        passed++;
+      }
     }
 
     // =========================================================================
@@ -806,12 +965,300 @@ async function runTests() {
       });
       assert(Math.abs(stitchedPartial.totalDurationSeconds - 22) <= 0.1);
       console.log(
-        "✅ [6/7] Parallel Promise.all crash isolation: HOST_2 crashed, HOST_1 preserved & downloadable"
+        "✅ [6/10] Parallel Promise.all crash isolation: HOST_2 crashed, HOST_1 preserved & downloadable"
       );
       passed++;
     }
 
-    console.log(`\n🎉 ALL ${passed}/7 VOICE LOCK BROWSER-FLOW HTTP E2E TESTS PASSED (0 live TTS calls)!`);
+    // =========================================================================
+    // TEST 9 (Parts 4 & 5 on REAL saved Tiggo 8 WAVs & report-fixed.md):
+    // - Contiguous 20-30s track windows with ZERO gaps
+    // - Per-turn acoustic outlier check flags AT LEAST R051 with «🎧 послушать» (warning, NOT qa='failed')
+    // - Short-turn check flags R018, R034, R037, R039, R042, R044, R047, R049, R053
+    // - suggestLongerTurnOptionsViaLlm returns 2 options in fake mode (0 live API calls)
+    // =========================================================================
+    {
+      const stage2Dir = path.resolve(process.cwd(), "public", "audio", "voice-lock-stage2");
+      const reportMd = fs.readFileSync(path.join(stage2Dir, "report-fixed.md"), "utf8");
+      const verPcm = extractRawPcm24k(fs.readFileSync(path.join(stage2Dir, "tiggo8-veronika-F1-raw.wav")));
+      const azizPcm = extractRawPcm24k(fs.readFileSync(path.join(stage2Dir, "tiggo8-aziz-M2-raw.wav")));
+
+      // Verify contiguous 20-30s windows with ZERO gaps across full tracks
+      for (const [name, pcm] of [
+        ["Вероника", verPcm],
+        ["Азиз", azizPcm],
+      ] as const) {
+        const dur = pcm.length / (PCM_SAMPLE_RATE * 2);
+        const wins = buildContiguousTrackWindows(dur);
+        assert(wins.length >= 7, `${name}: expected >=7 windows for ${dur.toFixed(1)}s`);
+        assert.strictEqual(wins[0].startSec, 0, `${name}: first window must start at 0`);
+        assert(
+          Math.abs(wins[wins.length - 1].endSec - dur) <= 0.05,
+          `${name}: last window must reach end of track`
+        );
+        for (let i = 0; i < wins.length; i++) {
+          const wLen = wins[i].endSec - wins[i].startSec;
+          assert(wLen >= 20 && wLen <= 30, `${name} win_${i} duration ${wLen}s out of [20, 30]s`);
+          if (i > 0) {
+            assert(
+              Math.abs(wins[i].startSec - wins[i - 1].endSec) <= 0.02,
+              `${name}: gap detected between win_${i - 1} and win_${i}`
+            );
+          }
+        }
+      }
+
+      const verClips: Array<{ turnId: string; rawPcm: Buffer; lufsBefore: number | null }> = [];
+      const azizClips: Array<{ turnId: string; rawPcm: Buffer; lufsBefore: number | null }> = [];
+      const shortFlaggedIds = new Set<string>();
+
+      for (const line of reportMd.split("\n")) {
+        if (!line.startsWith("|")) continue;
+        const cols = line.split("|").map((c) => c.trim());
+        if (cols.length < 13 || !/^\d+$/.test(cols[1])) continue;
+        const idx = parseInt(cols[1], 10);
+        const turnId = `R${String(idx).padStart(3, "0")}`;
+        const tcMatch = cols[2].match(/([\d.]+)[–-]([\d.]+)/);
+        const sp = cols[3];
+        const rawMatch = cols[5].match(/([\d.]+)[–-]([\d.]+)/);
+        const clipDur = parseFloat(cols[6].split("/")[0]);
+        const shiftSec = parseFloat(cols[8].replace("+", "")) || 0;
+        const lufsMatch = cols[12].match(/(-?[\d.]+)\s*→/);
+        if (!tcMatch || !rawMatch) continue;
+        const startSec = parseFloat(tcMatch[1]);
+        const endSec = parseFloat(tcMatch[2]);
+        const rawS = parseFloat(rawMatch[1]);
+        const rawE = parseFloat(rawMatch[2]);
+        const lufsBefore = lufsMatch ? parseFloat(lufsMatch[1]) : null;
+        const srcPcm = sp.includes("Вероника") ? verPcm : azizPcm;
+        const b0 = Math.max(0, Math.floor(rawS * PCM_SAMPLE_RATE) * 2);
+        const b1 = Math.min(srcPcm.length, Math.floor(rawE * PCM_SAMPLE_RATE) * 2);
+        const clipPcm = trimSilenceEdgesPcm(Buffer.from(srcPcm.subarray(b0, b1)));
+        if (sp.includes("Вероника")) {
+          verClips.push({ turnId, rawPcm: clipPcm, lufsBefore });
+        } else {
+          azizClips.push({ turnId, rawPcm: clipPcm, lufsBefore });
+        }
+
+        const shortInfo = computeShortTurnInfo({
+          startSec,
+          endSec,
+          dubbedDurationSec: clipDur,
+          shiftedStartBySec: shiftSec,
+          text: "Qisqa matn sinovi",
+        });
+        if (shortInfo?.isShortTurn) shortFlaggedIds.add(turnId);
+      }
+
+      const verOutliers = analyzeSpeakerTurnAcousticsAndOutliers({
+        clips: verClips,
+        gender: "female",
+      });
+      const r051 = verOutliers.perTurn.find((t) => t.turnId === "R051");
+      assert(r051, "R051 must be present in Veronika clips");
+      assert.strictEqual(
+        r051.listenFlag,
+        true,
+        `R051 MUST receive «🎧 послушать» flag! Got: ${JSON.stringify(r051)}`
+      );
+      assert(
+        r051.metrics.outlierCriteriaCount >= 2,
+        `R051 expected >= 2 outlier criteria, got ${r051.metrics.outlierCriteriaCount}`
+      );
+
+      const expectedShortTurns = ["R018", "R034", "R037", "R039", "R042", "R044", "R047", "R049", "R053"];
+      for (const reqId of expectedShortTurns) {
+        assert(
+          shortFlaggedIds.has(reqId),
+          `Short-turn detector MUST flag ${reqId} (flagged: ${Array.from(shortFlaggedIds).join(", ")})`
+        );
+      }
+
+      // Verify suggestLongerTurnOptionsViaLlm returns 2 distinct options (fake mode, 0 live calls)
+      const longer = await suggestLongerTurnOptionsViaLlm({} as any, {
+        originalTextRu: "Очень удобно в дороге.",
+        currentUzbekText: "Yo'lda juda qulay.",
+        endedEarlierBySec: 2.4,
+        dubbedDurationSec: 3.6,
+      });
+      assert.strictEqual(longer.options.length, 2);
+      assert.notStrictEqual(longer.options[0], longer.options[1]);
+
+      console.log(
+        `✅ [9/10] Real Tiggo 8 WAV audit: R051 flagged «🎧 послушать» (${r051.listenReasons.join("; ")}), all 9 short turns flagged (${expectedShortTurns.join(", ")}), 2 longer options generated`
+      );
+      passed++;
+    }
+
+    // =========================================================================
+    // TEST 10 (Part 6): MP4 Mux Loudness Pipeline on Synthetic -7 dBFS Original + -18 LUFS Uzbek Voice
+    // - Non-speech original leveled to -22 ± 1 LUFS
+    // - Under-speech original ducked smoothly (200ms) by -15 dB (~-37 LUFS)
+    // - Final MP4 measured -14 ± 0.5 LUFS, True Peak <= -1.5 dBTP
+    // - 0% mute_speech_keep_music mode also verified
+    // =========================================================================
+    {
+      const ffmpegBin = resolveFfmpegPath();
+      assert(ffmpegBin, "ffmpeg binary must be available for MP4 mux loudness test");
+
+      const muxWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), "ovozstudio-mux-test-"));
+      let outSmartPath = "";
+      let outMutePath = "";
+      try {
+        const videoDurationSec = 14;
+        const synthVideoPath = path.join(muxWorkDir, "orig_loud_music.mp4");
+
+        // Create a 14s synthetic MP4 with a loud -7 dBFS RMS complex chord audio track (48 kHz stereo)
+        const sr48 = 48000;
+        const totalFrames48 = sr48 * videoDurationSec;
+        const origPcm48 = Buffer.alloc(totalFrames48 * 4);
+        // Target ~-7 dBFS RMS (~0.447 RMS -> sum of 3 sines normalized so RMS ≈ 0.447)
+        for (let f = 0; f < totalFrames48; f++) {
+          const t = f / sr48;
+          const wave =
+            0.35 * Math.sin(2 * Math.PI * 330 * t) +
+            0.30 * Math.sin(2 * Math.PI * 440 * t) +
+            0.24 * Math.sin(2 * Math.PI * 660 * t);
+          const s = Math.max(-32767, Math.min(32767, Math.round(wave * 32767)));
+          origPcm48.writeInt16LE(s, f * 4);
+          origPcm48.writeInt16LE(s, f * 4 + 2);
+        }
+        const origWavPath = path.join(muxWorkDir, "orig_loud_music.wav");
+        const hdr48 = Buffer.alloc(44);
+        hdr48.write("RIFF", 0);
+        hdr48.writeUInt32LE(36 + origPcm48.length, 4);
+        hdr48.write("WAVE", 8);
+        hdr48.write("fmt ", 12);
+        hdr48.writeUInt32LE(16, 16);
+        hdr48.writeUInt16LE(1, 20);
+        hdr48.writeUInt16LE(2, 22);
+        hdr48.writeUInt32LE(sr48, 24);
+        hdr48.writeUInt32LE(sr48 * 4, 28);
+        hdr48.writeUInt16LE(4, 32);
+        hdr48.writeUInt16LE(16, 34);
+        hdr48.write("data", 36);
+        hdr48.writeUInt32LE(origPcm48.length, 40);
+        fs.writeFileSync(origWavPath, Buffer.concat([hdr48, origPcm48]));
+
+        execFileSync(
+          ffmpegBin,
+          [
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            `color=c=black:s=320x240:r=24:d=${videoDurationSec}`,
+            "-i",
+            origWavPath,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            synthVideoPath,
+          ],
+          { stdio: "ignore" }
+        );
+
+        // Create a 14s synthetic 24 kHz mono Uzbek dubbing WAV at ~-18 LUFS during speech intervals
+        const spokenIntervals = [
+          { startSec: 2.5, endSec: 6.5 },
+          { startSec: 8.5, endSec: 11.5 },
+        ];
+        const totalSamples24 = PCM_SAMPLE_RATE * videoDurationSec;
+        const dubPcm24 = Buffer.alloc(totalSamples24 * 2, 0);
+        // Speech-like harmonic signal calibrated to ~-18.0 LUFS integrated during speech
+        for (const iv of spokenIntervals) {
+          const s0 = Math.floor(iv.startSec * PCM_SAMPLE_RATE);
+          const s1 = Math.floor(iv.endSec * PCM_SAMPLE_RATE);
+          for (let i = s0; i < s1; i++) {
+            const t = i / PCM_SAMPLE_RATE;
+            const syllEnv = 0.75 + 0.25 * Math.sin(2 * Math.PI * 4.5 * t);
+            const sig =
+              syllEnv *
+              (0.19 * Math.sin(2 * Math.PI * 195 * t) +
+                0.14 * Math.sin(2 * Math.PI * 390 * t) +
+                0.085 * Math.sin(2 * Math.PI * 780 * t) +
+                0.068 * Math.sin(2 * Math.PI * 1560 * t));
+            dubPcm24.writeInt16LE(Math.max(-32767, Math.min(32767, Math.round(sig * 32767))), i * 2);
+          }
+        }
+        const dubWavBuf = buildWav24k(dubPcm24);
+
+        // 10a: smart_ducking (-22 LUFS non-speech, -15 dB under speech, 200ms ramps, 2-pass loudnorm -14 LUFS / <= -1.5 dBTP)
+        const smartMux = await muxDubbedAudioWithVideoFile({
+          videoFilePath: synthVideoPath,
+          dubbedWavBuffer: dubWavBuf,
+          spokenIntervals,
+          backgroundMode: "smart_ducking",
+        });
+        outSmartPath = smartMux.outMp4Path;
+        const lr = smartMux.loudnessReport;
+
+        assert(fs.existsSync(outSmartPath) && fs.statSync(outSmartPath).size > 1000, "Output MP4 must exist");
+        assert.strictEqual(lr.duckTransitionMs, 200, "Ducking transition must be 200ms (150-250ms)");
+        assert(
+          typeof lr.origNoSpeechLufs === "number" &&
+            Math.abs(lr.origNoSpeechLufs - -22.0) <= 1.0,
+          `Non-speech original MUST be -22 ± 1 LUFS, got ${lr.origNoSpeechLufs}`
+        );
+        assert(
+          typeof lr.origUnderSpeechLufs === "number" &&
+            lr.origUnderSpeechLufs <= lr.origNoSpeechLufs - 13.0,
+          `Under-speech original must be ~-15 dB quieter than non-speech (${lr.origNoSpeechLufs}), got ${lr.origUnderSpeechLufs}`
+        );
+        assert(
+          typeof lr.finalLufs === "number" && Math.abs(lr.finalLufs - -14.0) <= 0.5,
+          `Final MP4 MUST be -14 ± 0.5 LUFS, got ${lr.finalLufs}`
+        );
+        assert(
+          typeof lr.finalTruePeakDbtp === "number" && lr.finalTruePeakDbtp <= -1.5,
+          `Final MP4 True Peak MUST be <= -1.5 dBTP, got ${lr.finalTruePeakDbtp}`
+        );
+
+        // 10b: mute_speech_keep_music (0% under speech, -22 LUFS non-speech, -14 LUFS final)
+        const muteMux = await muxDubbedAudioWithVideoFile({
+          videoFilePath: synthVideoPath,
+          dubbedWavBuffer: dubWavBuf,
+          spokenIntervals,
+          backgroundMode: "mute_speech_keep_music",
+        });
+        outMutePath = muteMux.outMp4Path;
+        const lrMute = muteMux.loudnessReport;
+        assert(
+          typeof lrMute.origNoSpeechLufs === "number" &&
+            Math.abs(lrMute.origNoSpeechLufs - -22.0) <= 1.0,
+          `mute_speech_keep_music non-speech must be -22 ± 1 LUFS, got ${lrMute.origNoSpeechLufs}`
+        );
+        assert.strictEqual(lrMute.origUnderSpeechLufs, null, "mute_speech_keep_music under-speech must be 0% (null)");
+        assert(
+          typeof lrMute.finalLufs === "number" && Math.abs(lrMute.finalLufs - -14.0) <= 0.5,
+          `mute_speech_keep_music final MP4 must be -14 ± 0.5 LUFS, got ${lrMute.finalLufs}`
+        );
+        assert(
+          typeof lrMute.finalTruePeakDbtp === "number" && lrMute.finalTruePeakDbtp <= -1.5,
+          `mute_speech_keep_music final TP must be <= -1.5 dBTP, got ${lrMute.finalTruePeakDbtp}`
+        );
+
+        console.log(
+          `✅ [10/10] MP4 Mux Loudness Pipeline (smart_ducking): voice=${lr.voiceLufs} LUFS, origRawNoSpeech=${lr.origRawNoSpeechLufs} LUFS -> origNoSpeech=${lr.origNoSpeechLufs} LUFS, origUnderSpeech=${lr.origUnderSpeechLufs} LUFS, final=${lr.finalLufs} LUFS, TruePeak=${lr.finalTruePeakDbtp} dBTP, ramp=${lr.duckTransitionMs}ms`
+        );
+        console.log(
+          `   ↳ mute_speech_keep_music: origNoSpeech=${lrMute.origNoSpeechLufs} LUFS, origUnderSpeech=0%, final=${lrMute.finalLufs} LUFS, TruePeak=${lrMute.finalTruePeakDbtp} dBTP`
+        );
+        passed++;
+      } finally {
+        if (outSmartPath) fs.rmSync(outSmartPath, { force: true });
+        if (outMutePath) fs.rmSync(outMutePath, { force: true });
+        fs.rmSync(muxWorkDir, { recursive: true, force: true });
+      }
+    }
+
+    console.log(`\n🎉 ALL ${passed}/10 VOICE LOCK BROWSER-FLOW & AUDIT E2E TESTS PASSED (0 live TTS calls)!`);
   } finally {
     setVoiceLockFakeFaultInjectorForTesting(null);
     setTtsPayloadObserverForTesting(null);

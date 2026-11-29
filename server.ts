@@ -34,6 +34,7 @@ import {
   sanitizeDocumentedTtsTags,
   countSyllables,
   rephraseTurnShorterViaLlm,
+  suggestLongerTurnOptionsViaLlm,
   trimTrailingAndLeadingSilencePcm,
   type TurnSyncStatus,
 } from "./server/services/verbatimStoryboardService.ts";
@@ -1612,6 +1613,8 @@ app.use([
   "/api/podcast/synthesize",
   "/api/podcast/synthesize-dialogue",
   "/api/podcast/voice-lock/start",
+  "/api/podcast/voice-lock/regenerate-turns",
+  "/api/podcast/suggest-longer-turn",
   "/api/podcast/synthesize-single-turn",
   "/api/podcast/parse-verbatim-storyboard",
   "/api/podcast/generate-script",
@@ -7732,7 +7735,7 @@ app.post("/api/podcast/mux-dubbed-video", optionalMuxAudioUpload, async (req, re
       .filter((iv) => iv.endSec > iv.startSec);
 
     const effectiveMode = duckingMode || backgroundMode || "smart_ducking";
-    const outMp4Path = await muxDubbedAudioWithVideoFile({
+    const { outMp4Path, loudnessReport } = await muxDubbedAudioWithVideoFile({
       videoFilePath: session.filePath,
       dubbedWavBuffer,
       spokenIntervals,
@@ -7755,6 +7758,7 @@ app.post("/api/podcast/mux-dubbed-video", optionalMuxAudioUpload, async (req, re
     res.json({
       downloadUrl: `/api/podcast/download-dubbed-video/${encodeURIComponent(downloadId)}`,
       downloadId,
+      loudnessReport,
     });
   } catch (err: any) {
     console.error("[mux-dubbed-video] Error:", err);
@@ -7768,6 +7772,53 @@ app.post("/api/podcast/mux-dubbed-video", optionalMuxAudioUpload, async (req, re
     if (assembledCleanup) {
       await assembledCleanup();
     }
+  }
+});
+
+// 4b. Part 5: Suggest 2 naturally longer Uzbek phrasings for a short turn (no auto-replace)
+app.post("/api/podcast/suggest-longer-turn", requireAuth, async (req, res) => {
+  try {
+    const {
+      originalTextRu = "",
+      currentUzbekText = "",
+      endedEarlierBySec = 1.5,
+      dubbedDurationSec,
+      targetAdditionalSyllables,
+      speakerGender,
+      intonationRu,
+      inlineTags,
+    } = req.body || {};
+
+    const cleanCurrent = String(currentUzbekText || "").trim();
+    if (!cleanCurrent) {
+      return res.status(400).json({ error: "Текст реплики пуст." });
+    }
+    if (cleanCurrent.length > 2000) {
+      return res.status(400).json({ error: "Текст реплики слишком длинный." });
+    }
+
+    const ai = getGeminiClient();
+    const result = await suggestLongerTurnOptionsViaLlm(ai, {
+      originalTextRu: typeof originalTextRu === "string" ? originalTextRu.slice(0, 2000) : "",
+      currentUzbekText: cleanCurrent,
+      endedEarlierBySec: Number(endedEarlierBySec) > 0 ? Number(endedEarlierBySec) : 1.5,
+      dubbedDurationSec:
+        typeof dubbedDurationSec === "number" && dubbedDurationSec > 0 ? dubbedDurationSec : undefined,
+      targetAdditionalSyllables:
+        typeof targetAdditionalSyllables === "number" && targetAdditionalSyllables > 0
+          ? targetAdditionalSyllables
+          : undefined,
+      speakerGender: speakerGender === "female" ? "female" : "male",
+      intonationRu: typeof intonationRu === "string" ? intonationRu.slice(0, 300) : undefined,
+      inlineTags: Array.isArray(inlineTags) ? inlineTags.slice(0, 6).map(String) : undefined,
+    });
+
+    return res.json(result);
+  } catch (err: any) {
+    console.error("[suggest-longer-turn] Error:", err);
+    return res.status(500).json({
+      error: err?.message || "Не удалось предложить более длинные варианты реплики.",
+    });
   }
 });
 

@@ -14,6 +14,7 @@ import { sanitizeBaseStyle } from "../../../src/utils/dubbingStyle.ts";
 import {
   validateVoiceLockPreflight,
   executePreparedVoiceLockPlan,
+  regenerateVoiceLockTurns,
   type VoiceLockSpeakerProgress,
   type VoiceLockExecutionResult,
 } from "./voiceLockEngine.ts";
@@ -561,6 +562,10 @@ export function createVoiceLockRouter(deps: VoiceLockRouterDeps): express.Router
                 qa: r.qa,
                 qaReason: r.qaReason,
                 needsShorten: r.needsShorten,
+                listenFlag: Boolean(r.listenFlag),
+                listenReasons: r.listenReasons || [],
+                acousticMetrics: r.acousticMetrics,
+                endedEarlierBySec: r.endedEarlierBySec,
                 subBlockIndex: 0,
                 synthesisFailed: r.qa === "failed" || !r.wavBase64,
               };
@@ -783,6 +788,188 @@ export function createVoiceLockRouter(deps: VoiceLockRouterDeps): express.Router
       turns,
     });
   });
+
+  // =========================================================================
+  // POST /api/podcast/voice-lock/regenerate-turns
+  // Part 3: Selective regeneration of 1 or multiple turns of ONE speaker using
+  // the SAME persistent voice_... ID in EXACTLY 1 TTS call (with adjacent context).
+  // =========================================================================
+  router.post(
+    "/regenerate-turns",
+    deps.requireCreditBalance((req: any) =>
+      Math.max(1, Math.min(5, Array.isArray(req.body?.targetTurnIds) ? req.body.targetTurnIds.length : 1))
+    ),
+    async (req: Request, res: Response) => {
+      try {
+        const {
+          turns = [],
+          targetTurnIds = [],
+          host1Voice = {},
+          host2Voice = {},
+          speakerVoices = {},
+          existingSpeakerClips = {},
+          useDeliveryEmotions = true,
+          pronunciationDictionary: rawPronunciationDictionary = [],
+        } = req.body || {};
+
+        if (!Array.isArray(turns) || turns.length === 0) {
+          return res.status(400).json({ error: "Список реплик (turns) пуст." });
+        }
+        if (!Array.isArray(targetTurnIds) || targetTurnIds.length === 0) {
+          return res.status(400).json({ error: "Выберите хотя бы одну реплику для перегенерации." });
+        }
+
+        const cleanTargetIds = Array.from(
+          new Set(targetTurnIds.map((id: any) => String(id || "").trim()).filter(Boolean))
+        );
+        if (cleanTargetIds.length === 0) {
+          return res.status(400).json({ error: "Выберите хотя бы одну реплику для перегенерации." });
+        }
+        if (cleanTargetIds.length > 25) {
+          return res.status(400).json({
+            error: "За один запрос точечной перегенерации можно выбрать не более 25 реплик одного ведущего.",
+          });
+        }
+
+        const cleanPronunciationDict = normalizePronunciationDictionary(rawPronunciationDictionary);
+        const mergedSpeakerVoices: Record<string, any> = {
+          ...(speakerVoices && typeof speakerVoices === "object" ? speakerVoices : {}),
+        };
+
+        const batchInputTurns: BatchInputTurn[] = turns.map((turn: any, i: number) => {
+          const speakerKey = String(turn.speakerId || "HOST_1");
+          const resolved = deps.resolveSpeakerVoiceProfile(
+            speakerKey,
+            turn,
+            host1Voice,
+            host2Voice,
+            mergedSpeakerVoices,
+            true // prioritize speaker settings over stale turn.voiceId
+          );
+          const rawText = String(turn.text || "").trim() || "...";
+          const nextStartSec =
+            typeof turn.nextTurnStartSec === "number"
+              ? turn.nextTurnStartSec
+              : i + 1 < turns.length && typeof turns[i + 1]?.startSec === "number"
+                ? turns[i + 1].startSec
+                : turn.endSec || 0;
+          const gapAfterSec =
+            typeof turn.gapAfterSec === "number" && turn.gapAfterSec >= 0
+              ? turn.gapAfterSec
+              : typeof turn.endSec === "number"
+                ? Math.max(0, Math.round((nextStartSec - turn.endSec) * 100) / 100)
+                : 0;
+
+          return {
+            id: String(turn.id || `turn-${i}`),
+            index: i,
+            speakerId: speakerKey,
+            speakerName: String(turn.speakerName || resolved.speakerName),
+            text: rawText,
+            cleanSpeechText: rawText,
+            style: "",
+            startSec: typeof turn.startSec === "number" ? turn.startSec : undefined,
+            endSec: typeof turn.endSec === "number" ? turn.endSec : undefined,
+            gapAfterSec,
+            emotion: turn.emotion,
+            intonationRu: turn.intonationRu,
+            originalTextRu: turn.originalTextRu || turn.originalText,
+            speakerGender: resolved.gender,
+            sceneTitle: turn.sceneTitle || turn.chapter || undefined,
+            inlineTags: turn.inlineTags,
+            rawTurn: turn,
+          };
+        });
+
+        // Validate all targetTurnIds belong to ONE speaker
+        const byId = new Map(batchInputTurns.map((t) => [t.id, t]));
+        const targetSpeakerIds = new Set<string>();
+        for (const id of cleanTargetIds) {
+          const found = byId.get(id);
+          if (!found) {
+            return res.status(400).json({ error: `Реплика ${id} не найдена в сценарии.` });
+          }
+          targetSpeakerIds.add(found.speakerId);
+        }
+        if (targetSpeakerIds.size !== 1) {
+          return res.status(400).json({
+            error: "Для точечной перегенерации выберите реплики только одного ведущего.",
+          });
+        }
+
+        const targetSpeakerId = Array.from(targetSpeakerIds)[0];
+        const sampleTurn = byId.get(cleanTargetIds[0])!.rawTurn;
+        const resolved = deps.resolveSpeakerVoiceProfile(
+          targetSpeakerId,
+          sampleTurn,
+          host1Voice,
+          host2Voice,
+          mergedSpeakerVoices,
+          true
+        );
+        const customEntry =
+          mergedSpeakerVoices[targetSpeakerId] ||
+          (targetSpeakerId === "HOST_1" ? host1Voice : targetSpeakerId === "HOST_2" ? host2Voice : null) ||
+          {};
+        const hostFallback =
+          targetSpeakerId === "HOST_1" ? host1Voice : targetSpeakerId === "HOST_2" ? host2Voice : null;
+
+        const speaker: ResolvedBatchSpeaker = {
+          speakerId: targetSpeakerId,
+          speakerName: resolved.speakerName,
+          baseVoice: resolved.baseVoice,
+          voiceId: resolved.voiceId,
+          voiceType: resolved.voiceType,
+          identityVersion: resolved.identityVersion,
+          gender: resolved.gender,
+          isCloned:
+            resolved.voiceType === "prompted" ||
+            resolved.voiceType === "replicated" ||
+            isStoredVoiceId(resolved.voiceId),
+          replicatedVoiceConfig: customEntry?.replicatedVoiceConfig,
+          baseSpeechStyle: sanitizeBaseStyle(
+            customEntry?.baseStyle ?? hostFallback?.baseStyle,
+            resolved.gender
+          ),
+        };
+
+        const ai = deps.getAiClient();
+        const result = await regenerateVoiceLockTurns(ai, {
+          allTurns: batchInputTurns,
+          targetTurnIds: cleanTargetIds,
+          speaker,
+          existingSpeakerClips:
+            existingSpeakerClips && typeof existingSpeakerClips === "object"
+              ? existingSpeakerClips
+              : {},
+          useDeliveryEmotions: useDeliveryEmotions !== false,
+          pronunciationDictionary: cleanPronunciationDict,
+        });
+
+        let creditsRemaining = (req as any).userBalance;
+        if (result.replacedCount > 0 && typeof (req as any).deductCredits === "function") {
+          try {
+            creditsRemaining = await (req as any).deductCredits();
+          } catch {
+            // Non-fatal credit ledger error
+          }
+        }
+
+        return res.json({
+          ...result,
+          creditsRemaining,
+        });
+      } catch (err: any) {
+        const msg = String(err?.message || "Ошибка точечной перегенерации Voice Lock");
+        const isClientErr =
+          /Выберите|не найдена|одного ведущего|постоянный голос|не удалось проверить/i.test(msg);
+        return res.status(isClientErr ? 400 : 500).json({
+          error: msg,
+          message_ru: msg,
+        });
+      }
+    }
+  );
 
   return router;
 }

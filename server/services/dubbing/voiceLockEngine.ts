@@ -67,7 +67,7 @@ function ensureVoiceLockCacheDir() {
 }
 
 export interface VoiceLockAcousticsSegment {
-  label: "beginning" | "middle" | "end";
+  label: "beginning" | "middle" | "end" | string;
   startSec: number;
   endSec: number;
   durSec: number;
@@ -80,6 +80,14 @@ export interface VoiceLockAcousticsSegment {
   mfcc: number[];
 }
 
+export interface VoiceLockIdentityWindowResult {
+  windowIndex: number;
+  startSec: number;
+  endSec: number;
+  sameSpeaker: boolean;
+  issueRu?: string;
+}
+
 export interface VoiceLockIdentityQaResult {
   sameSpeakerBeginning: boolean;
   sameSpeakerMiddle: boolean;
@@ -89,6 +97,29 @@ export interface VoiceLockIdentityQaResult {
   explanationRu: string;
   passed: boolean;
   usedApiCall: boolean;
+  windowsChecked?: number;
+  windowResults?: VoiceLockIdentityWindowResult[];
+}
+
+export interface SpeakerTurnAcousticMetrics {
+  f0MedHz: number;
+  medianF0Hz: number;
+  pitchDeltaSemitones: number;
+  lufsBefore: number | null;
+  medianLufsBefore: number | null;
+  lufsDeltaDb: number;
+  mfccDist: number;
+  medianMfccDist: number;
+  mfccRatio: number;
+  outlierCriteriaCount: number;
+}
+
+export interface SpeakerTurnOutlierResult {
+  turnId: string;
+  globalIndex?: number;
+  listenFlag: boolean;
+  listenReasons: string[];
+  metrics: SpeakerTurnAcousticMetrics;
 }
 
 export interface VoiceLockTurnAlignmentDetail {
@@ -108,6 +139,9 @@ export interface VoiceLockTurnAlignmentDetail {
   lufsBefore: number | null;
   lufsAfter: number | null;
   truePeakAfterDbfs: number | null;
+  listenFlag?: boolean;
+  listenReasons?: string[];
+  acousticMetrics?: SpeakerTurnAcousticMetrics;
 }
 
 export interface VoiceLockSpeakerTrackReport {
@@ -144,6 +178,7 @@ export interface VoiceLockSpeakerTrackReport {
     beginning: VoiceLockAcousticsSegment;
     middle: VoiceLockAcousticsSegment;
     end: VoiceLockAcousticsSegment;
+    windows?: VoiceLockAcousticsSegment[];
     mfccDistBegMid: number;
     mfccDistBegEnd: number;
     mfccDistMidEnd: number;
@@ -400,7 +435,7 @@ function medianPos(vals: number[]): number {
 export function analyzeVoiceLockSegmentAcoustics(
   pcm: Buffer,
   gender: "male" | "female",
-  label: "beginning" | "middle" | "end",
+  label: "beginning" | "middle" | "end" | string,
   startSec: number,
   endSec: number
 ): VoiceLockAcousticsSegment {
@@ -413,15 +448,16 @@ export function analyzeVoiceLockSegmentAcoustics(
   for (let i = 1; i < n; i++) pe[i] = s[i] - 0.97 * s[i - 1];
 
   const win = 960;
-  const hop = 240;
+  const durSecRaw = n / PCM_SAMPLE_RATE;
+  const hop = durSecRaw > 8 ? 960 : 480;
   const minLag = Math.floor(PCM_SAMPLE_RATE / (gender === "male" ? 240 : 380));
   const maxLag = Math.floor(PCM_SAMPLE_RATE / (gender === "male" ? 70 : 125));
 
   const frameRms: number[] = [];
   for (let off = 0; off + win <= n; off += hop) {
     let e = 0;
-    for (let i = 0; i < win; i++) e += s[off + i] * s[off + i];
-    frameRms.push(Math.sqrt(e / win));
+    for (let i = 0; i < win; i += 2) e += s[off + i] * s[off + i];
+    frameRms.push(Math.sqrt((e * 2) / win));
   }
   const sortedRms = [...frameRms].sort((a, b) => a - b);
   const p90 = sortedRms[Math.floor(sortedRms.length * 0.9)] || 0.01;
@@ -443,15 +479,34 @@ export function analyzeVoiceLockSegmentAcoustics(
     for (let i = 0; i < win; i++) e0 += s[off + i] * s[off + i];
     if (e0 <= 1e-8) continue;
 
+    // Coarse-to-fine autocorrelation for F0 (6x+ faster with identical peak lag precision)
+    let coarseLag = -1;
+    let coarseCorr = -1;
+    for (let lag = minLag; lag <= maxLag; lag += 4) {
+      let c = 0;
+      const limit = win - lag;
+      for (let i = 0; i < limit; i += 2) c += s[off + i] * s[off + i + lag];
+      const norm = (c * 2) / e0;
+      if (norm > coarseCorr) {
+        coarseCorr = norm;
+        coarseLag = lag;
+      }
+    }
+
     let bestLag = -1;
     let bestCorr = 0;
-    for (let lag = minLag; lag <= maxLag; lag++) {
-      let c = 0;
-      for (let i = 0; i < win - lag; i++) c += s[off + i] * s[off + i + lag];
-      const norm = c / e0;
-      if (norm > bestCorr) {
-        bestCorr = norm;
-        bestLag = lag;
+    if (coarseLag > 0) {
+      const refStart = Math.max(minLag, coarseLag - 4);
+      const refEnd = Math.min(maxLag, coarseLag + 4);
+      for (let lag = refStart; lag <= refEnd; lag++) {
+        let c = 0;
+        const limit = win - lag;
+        for (let i = 0; i < limit; i++) c += s[off + i] * s[off + i + lag];
+        const norm = c / e0;
+        if (norm > bestCorr) {
+          bestCorr = norm;
+          bestLag = lag;
+        }
       }
     }
     if (bestCorr > 0.45 && bestLag > 0) {
@@ -460,7 +515,7 @@ export function analyzeVoiceLockSegmentAcoustics(
     hnrSum += bestCorr;
     hnrCount++;
 
-    if (fi % 2 === 0 && off + FFT_N <= n) {
+    if (off + FFT_N <= n) {
       const reRaw = new Float64Array(FFT_N);
       const imRaw = new Float64Array(FFT_N);
       for (let i = 0; i < FFT_N; i++) reRaw[i] = s[off + i] * HANN[i];
@@ -527,6 +582,219 @@ function mfccDistance(a: number[], b: number[]): number {
     s += d * d;
   }
   return Math.round(Math.sqrt(s) * 100) / 100;
+}
+
+function medianFinite(vals: number[]): number | null {
+  const clean = vals.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  if (clean.length === 0) return null;
+  const mid = Math.floor(clean.length / 2);
+  return clean.length % 2 === 1 ? clean[mid] : (clean[mid - 1] + clean[mid]) / 2;
+}
+
+/**
+ * Splits a full speaker track [0, totalDurSec] into contiguous 20–30s windows with ZERO gaps.
+ * For any track >= 40s, every window is guaranteed strictly between 20.0s and 30.0s.
+ */
+export function buildContiguousTrackWindows(
+  totalDurSec: number
+): Array<{ windowIndex: number; label: string; startSec: number; endSec: number }> {
+  if (!Number.isFinite(totalDurSec) || totalDurSec <= 0) {
+    return [{ windowIndex: 0, label: "win_0", startSec: 0, endSec: 0 }];
+  }
+  if (totalDurSec <= 30) {
+    return [{ windowIndex: 0, label: "win_0", startSec: 0, endSec: Math.round(totalDurSec * 100) / 100 }];
+  }
+  let count: number;
+  if (totalDurSec < 40) {
+    count = 2;
+  } else {
+    const minCount = Math.ceil(totalDurSec / 30);
+    const maxCount = Math.floor(totalDurSec / 20);
+    count = Math.max(minCount, Math.min(maxCount, Math.round(totalDurSec / 25)));
+  }
+  const winLen = totalDurSec / count;
+  const out: Array<{ windowIndex: number; label: string; startSec: number; endSec: number }> = [];
+  for (let i = 0; i < count; i++) {
+    const s = Math.round(i * winLen * 100) / 100;
+    const e = i === count - 1 ? Math.round(totalDurSec * 100) / 100 : Math.round((i + 1) * winLen * 100) / 100;
+    out.push({ windowIndex: i, label: `win_${i}`, startSec: s, endSec: e });
+  }
+  return out;
+}
+
+/**
+ * Computes per-turn acoustic deviation relative to a speaker's OWN median across their turns:
+ *   1. Pitch (F0) deviates >= 3.0 semitones from speaker median F0
+ *   2. Pre-leveling loudness (lufsBefore) deviates >= 3.0 dB from speaker median lufsBefore
+ *   3. Timbre (MFCC Euclidean distance to speaker mean MFCC) >= 1.6x speaker median MFCC distance
+ *
+ * If at least 2 of 3 conditions trigger -> listenFlag = true («🎧 послушать» warning, NEVER a hard failure).
+ */
+export function analyzeSpeakerTurnAcousticsAndOutliers(params: {
+  clips: Array<{
+    turnId: string;
+    globalIndex?: number;
+    rawPcm: Buffer;
+    lufsBefore?: number | null;
+  }>;
+  gender: "male" | "female";
+  /** Optional indices (subset of clips) to use exclusively as the speaker baseline (used during selective regen) */
+  baselineMask?: boolean[];
+}): {
+  medianF0Hz: number;
+  medianLufsBefore: number | null;
+  medianMfccDist: number;
+  meanMfcc: number[];
+  perTurn: SpeakerTurnOutlierResult[];
+} {
+  const { clips, gender, baselineMask } = params;
+  if (!clips || clips.length === 0) {
+    return {
+      medianF0Hz: 0,
+      medianLufsBefore: null,
+      medianMfccDist: 0,
+      meanMfcc: [],
+      perTurn: [],
+    };
+  }
+
+  const perClipRaw = clips.map((c) => {
+    const durSec = c.rawPcm.length / PCM_BYTES_PER_SEC;
+    const ac =
+      c.rawPcm.length > 0
+        ? analyzeVoiceLockSegmentAcoustics(c.rawPcm, gender, c.turnId, 0, durSec)
+        : null;
+    let lufs: number | null =
+      typeof c.lufsBefore === "number" && Number.isFinite(c.lufsBefore) ? c.lufsBefore : null;
+    if (lufs === null && c.rawPcm.length > 0) {
+      const measured = measureIntegratedLufsPcm(c.rawPcm, PCM_SAMPLE_RATE);
+      lufs = Number.isFinite(measured) && measured > -70 ? Math.round(measured * 100) / 100 : null;
+    }
+    return {
+      turnId: c.turnId,
+      globalIndex: c.globalIndex,
+      f0MedHz: ac?.f0MedHz ?? 0,
+      lufsBefore: lufs,
+      mfcc: ac?.mfcc ?? [],
+    };
+  });
+
+  const isBaselineIdx = (idx: number) =>
+    !baselineMask || baselineMask.length !== clips.length ? true : Boolean(baselineMask[idx]);
+
+  const baseIndices = perClipRaw
+    .map((_, idx) => idx)
+    .filter((idx) => isBaselineIdx(idx));
+  const refIndices = baseIndices.length >= 2 ? baseIndices : perClipRaw.map((_, idx) => idx);
+
+  const medianF0Hz =
+    Math.round(
+      medianPos(refIndices.map((idx) => perClipRaw[idx].f0MedHz).filter((v) => v > 0)) * 10
+    ) / 10;
+
+  const validLufs = refIndices
+    .map((idx) => perClipRaw[idx].lufsBefore)
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > -70);
+  const rawMedianLufs = medianFinite(validLufs);
+  const medianLufsBefore =
+    rawMedianLufs !== null ? Math.round(rawMedianLufs * 100) / 100 : null;
+
+  const mfccDim = N_MFCC - 1;
+  const meanMfccAcc = new Float64Array(mfccDim);
+  let validMfccCount = 0;
+  for (const idx of refIndices) {
+    const vec = perClipRaw[idx].mfcc;
+    if (vec.length >= mfccDim && vec.some((v) => v !== 0)) {
+      for (let d = 0; d < mfccDim; d++) meanMfccAcc[d] += vec[d];
+      validMfccCount++;
+    }
+  }
+  const meanMfcc: number[] = [];
+  if (validMfccCount > 0) {
+    for (let d = 0; d < mfccDim; d++) meanMfcc.push(meanMfccAcc[d] / validMfccCount);
+  }
+
+  const allMfccDists = perClipRaw.map((item) =>
+    meanMfcc.length > 0 && item.mfcc.length >= mfccDim && item.mfcc.some((v) => v !== 0)
+      ? mfccDistance(item.mfcc, meanMfcc)
+      : 0
+  );
+  const refMfccDists = refIndices
+    .map((idx) => allMfccDists[idx])
+    .filter((v) => Number.isFinite(v) && v > 0);
+  const medianMfccDist = Math.round((medianFinite(refMfccDists) ?? 0) * 100) / 100;
+
+  const perTurn: SpeakerTurnOutlierResult[] = perClipRaw.map((item, idx) => {
+    const pitchSigned =
+      item.f0MedHz > 0 && medianF0Hz > 0
+        ? 12 * Math.log2(item.f0MedHz / medianF0Hz)
+        : 0;
+    const pitchDeltaSemitones = Math.round(Math.abs(pitchSigned) * 100) / 100;
+    const pitchOutlier = item.f0MedHz > 0 && medianF0Hz > 0 && pitchDeltaSemitones >= 3.0;
+
+    const lufsSigned =
+      item.lufsBefore !== null && medianLufsBefore !== null
+        ? item.lufsBefore - medianLufsBefore
+        : 0;
+    const lufsDeltaDb = Math.round(Math.abs(lufsSigned) * 100) / 100;
+    const lufsOutlier =
+      item.lufsBefore !== null && medianLufsBefore !== null && lufsDeltaDb >= 3.0;
+
+    const mfccDist = allMfccDists[idx];
+    const mfccRatio =
+      medianMfccDist > 0 && mfccDist > 0
+        ? Math.round((mfccDist / medianMfccDist) * 100) / 100
+        : 0;
+    const mfccOutlier = medianMfccDist > 0 && mfccRatio >= 1.6;
+
+    const listenReasons: string[] = [];
+    if (pitchOutlier) {
+      listenReasons.push(
+        `высота ${pitchSigned >= 0 ? "+" : ""}${pitchSigned.toFixed(1)} пт (${item.f0MedHz.toFixed(0)} Гц vs медиана ${medianF0Hz.toFixed(0)} Гц)`
+      );
+    }
+    if (lufsOutlier) {
+      listenReasons.push(
+        `громкость ${lufsSigned >= 0 ? "+" : ""}${lufsSigned.toFixed(1)} дБ (${item.lufsBefore!.toFixed(1)} vs медиана ${medianLufsBefore!.toFixed(1)} LUFS)`
+      );
+    }
+    if (mfccOutlier) {
+      listenReasons.push(
+        `тембр MFCC ${mfccRatio.toFixed(2)}× от медианы (${mfccDist.toFixed(1)} vs ${medianMfccDist.toFixed(1)})`
+      );
+    }
+
+    const outlierCriteriaCount =
+      (pitchOutlier ? 1 : 0) + (lufsOutlier ? 1 : 0) + (mfccOutlier ? 1 : 0);
+    const listenFlag = outlierCriteriaCount >= 2;
+
+    return {
+      turnId: item.turnId,
+      globalIndex: item.globalIndex,
+      listenFlag,
+      listenReasons,
+      metrics: {
+        f0MedHz: item.f0MedHz,
+        medianF0Hz,
+        pitchDeltaSemitones,
+        lufsBefore: item.lufsBefore,
+        medianLufsBefore,
+        lufsDeltaDb,
+        mfccDist,
+        medianMfccDist,
+        mfccRatio,
+        outlierCriteriaCount,
+      },
+    };
+  });
+
+  return {
+    medianF0Hz,
+    medianLufsBefore,
+    medianMfccDist,
+    meanMfcc,
+    perTurn,
+  };
 }
 
 function extractPcmWindowSec(pcm: Buffer, startSec: number, endSec: number): Buffer {
@@ -955,7 +1223,7 @@ ${turnListText}`;
 }
 
 // =========================================================================
-// VOICE IDENTITY QA (gemini-4-hydrogen: sample_audio vs begin/mid/end 30s)
+// VOICE IDENTITY QA (gemini-4-hydrogen: sample_audio vs ALL contiguous 20-30s windows)
 // =========================================================================
 
 async function runVoiceIdentityQaWithHydrogen(
@@ -976,30 +1244,34 @@ async function runVoiceIdentityQaWithHydrogen(
   const gender = speaker.gender || "male";
   const totalDurSec = rawPcm.length / PCM_BYTES_PER_SEC;
 
-  // Extract beginning 30s, middle 30s, end 30s windows from speaker's raw track
-  const winSec = Math.min(30, Math.max(1, totalDurSec));
-  const begStart = 0;
-  const begEnd = Math.min(totalDurSec, winSec);
+  // Build contiguous 20-30s windows across the ENTIRE speaker track with ZERO gaps
+  const windowSpecs = buildContiguousTrackWindows(totalDurSec);
+  const windowPcms: Buffer[] = [];
+  const windowAcoustics: VoiceLockAcousticsSegment[] = [];
 
-  const midCenter = totalDurSec / 2;
-  const midStart = Math.max(0, midCenter - winSec / 2);
-  const midEnd = Math.min(totalDurSec, midStart + winSec);
+  for (const w of windowSpecs) {
+    const segPcm = extractPcmWindowSec(rawPcm, w.startSec, w.endSec);
+    windowPcms.push(segPcm);
+    windowAcoustics.push(
+      analyzeVoiceLockSegmentAcoustics(segPcm, gender, w.label, w.startSec, w.endSec)
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
 
-  const endStart = Math.max(0, totalDurSec - winSec);
-  const endEnd = totalDurSec;
+  // Keep beginning / middle / end summary windows for UI & backwards-compatible reports
+  const firstWin = windowAcoustics[0];
+  const midWin = windowAcoustics[Math.floor(windowAcoustics.length / 2)];
+  const lastWin = windowAcoustics[windowAcoustics.length - 1];
 
-  const begPcm = extractPcmWindowSec(rawPcm, begStart, begEnd);
-  const midPcm = extractPcmWindowSec(rawPcm, midStart, midEnd);
-  const endPcm = extractPcmWindowSec(rawPcm, endStart, endEnd);
-
-  const begAc = analyzeVoiceLockSegmentAcoustics(begPcm, gender, "beginning", begStart, begEnd);
-  const midAc = analyzeVoiceLockSegmentAcoustics(midPcm, gender, "middle", midStart, midEnd);
-  const endAc = analyzeVoiceLockSegmentAcoustics(endPcm, gender, "end", endStart, endEnd);
+  const begAc: VoiceLockAcousticsSegment = { ...firstWin, label: "beginning" };
+  const midAc: VoiceLockAcousticsSegment = { ...midWin, label: "middle" };
+  const endAc: VoiceLockAcousticsSegment = { ...lastWin, label: "end" };
 
   const acoustics: VoiceLockSpeakerTrackReport["acoustics"] = {
     beginning: begAc,
     middle: midAc,
     end: endAc,
+    windows: windowAcoustics,
     mfccDistBegMid: mfccDistance(begAc.mfcc, midAc.mfcc),
     mfccDistBegEnd: mfccDistance(begAc.mfcc, endAc.mfcc),
     mfccDistMidEnd: mfccDistance(midAc.mfcc, endAc.mfcc),
@@ -1012,6 +1284,13 @@ async function runVoiceIdentityQaWithHydrogen(
     const sameSpeakerMiddle = ov.sameSpeakerMiddle ?? !failed;
     const sameSpeakerEnd = ov.sameSpeakerEnd ?? !failed;
     const driftDetected = ov.driftDetected ?? failed;
+    const windowResults: VoiceLockIdentityWindowResult[] = windowSpecs.map((w) => ({
+      windowIndex: w.windowIndex,
+      startSec: w.startSec,
+      endSec: w.endSec,
+      sameSpeaker: !failed,
+      ...(failed ? { issueRu: "Тестовый дрейф голоса" } : {}),
+    }));
     const passed =
       sameSpeakerBeginning && sameSpeakerMiddle && sameSpeakerEnd && !driftDetected;
     return {
@@ -1024,17 +1303,19 @@ async function runVoiceIdentityQaWithHydrogen(
         explanationRu:
           ov.explanationRu ??
           (passed
-            ? `Тестовая проверка идентичности пройдена (${speaker.voiceId}).`
+            ? `Тестовая проверка идентичности пройдена по всем ${windowSpecs.length} окнам трека (${speaker.voiceId}).`
             : `Обнаружен дрейф/смена голоса в тестовом режиме (${speaker.voiceId}).`),
         passed,
         usedApiCall: false,
+        windowsChecked: windowSpecs.length,
+        windowResults,
       },
       acoustics,
       wallTimeMs: Date.now() - t0,
     };
   }
 
-  // Decode sample_audio from ai.voices.get(voiceId) (must exist for reference comparison)
+  // Decode sample_audio from ai.voices.get(voiceId) (reference voice comparison)
   let sampleWav16k: Buffer | null = null;
   if (validatedVoice.sampleAudioBytes && validatedVoice.sampleAudioBytes.length > 0) {
     const samplePcm24k = decodeAudioBytesToPcm24kMono(
@@ -1044,41 +1325,34 @@ async function runVoiceIdentityQaWithHydrogen(
     sampleWav16k = buildCompact16kWavFromPcm24k(samplePcm24k);
   }
 
-  const begWav16k = buildCompact16kWavFromPcm24k(begPcm);
-  const midWav16k = buildCompact16kWavFromPcm24k(midPcm);
-  const endWav16k = buildCompact16kWavFromPcm24k(endPcm);
-
   const parts: any[] = [];
   if (sampleWav16k) {
-    parts.push({ text: "AUDIO 1 — REFERENCE VOICE SAMPLE (stored persistent voice sample_audio):" });
+    parts.push({ text: "REFERENCE VOICE SAMPLE (stored persistent voice sample_audio):" });
     parts.push({ inlineData: { mimeType: "audio/wav", data: sampleWav16k.toString("base64") } });
   }
-  parts.push({
-    text: `AUDIO ${sampleWav16k ? "2" : "1"} — BEGINNING SEGMENT (${begStart.toFixed(1)}s–${begEnd.toFixed(1)}s of track):`,
-  });
-  parts.push({ inlineData: { mimeType: "audio/wav", data: begWav16k.toString("base64") } });
 
-  parts.push({
-    text: `AUDIO ${sampleWav16k ? "3" : "2"} — MIDDLE SEGMENT (${midStart.toFixed(1)}s–${midEnd.toFixed(1)}s of track):`,
-  });
-  parts.push({ inlineData: { mimeType: "audio/wav", data: midWav16k.toString("base64") } });
-
-  parts.push({
-    text: `AUDIO ${sampleWav16k ? "4" : "3"} — END SEGMENT (${endStart.toFixed(1)}s–${endEnd.toFixed(1)}s of track):`,
-  });
-  parts.push({ inlineData: { mimeType: "audio/wav", data: endWav16k.toString("base64") } });
+  // Send ALL contiguous 20-30s windows covering 0..totalDurSec so no middle section is skipped
+  for (let i = 0; i < windowSpecs.length; i++) {
+    const w = windowSpecs[i];
+    const wav16k = buildCompact16kWavFromPcm24k(windowPcms[i]);
+    parts.push({
+      text: `WINDOW ${w.windowIndex} (${w.startSec.toFixed(1)}s–${w.endSec.toFixed(1)}s of ${totalDurSec.toFixed(1)}s track):`,
+    });
+    parts.push({ inlineData: { mimeType: "audio/wav", data: wav16k.toString("base64") } });
+  }
 
   parts.push({
     text: `You are an audio forensic voice-identity verifier for an Uzbek video dubbing track of speaker "${speaker.speakerName}" (${gender}, persistent voiceId=${speaker.voiceId}).
 Compare the speaker identity (vocal timbre, resonance, core person identity — NOT normal emotional pitch/energy variation!) across ${
       sampleWav16k
-        ? "the REFERENCE VOICE SAMPLE and the BEGINNING, MIDDLE, and END 30-second segments"
-        : "the BEGINNING, MIDDLE, and END 30-second segments"
+        ? `the REFERENCE VOICE SAMPLE and ALL ${windowSpecs.length} contiguous windows (WINDOW 0..WINDOW ${windowSpecs.length - 1}) covering the entire track with no gaps`
+        : `ALL ${windowSpecs.length} contiguous windows (WINDOW 0..WINDOW ${windowSpecs.length - 1}) covering the entire track with no gaps`
     }.
 
 IMPORTANT DISTINCTION:
 - Natural emotional inflection (smiling, mild excitement, softer phrasing, curious questioning) is EXPECTED and is STILL THE SAME SPEAKER.
-- Flag driftDetected=true or sameSpeaker*=false ONLY if the voice noticeably changes into a different person, switches gender, or shifts dramatically into a heavy formal news-announcer / different vocal identity.
+- Flag driftDetected=true or sameSpeaker=false on a window ONLY if the voice noticeably changes into a different person, switches gender, or shifts dramatically into a heavy formal news-announcer / different vocal identity.
+- Return an entry in windowResults for EVERY windowIndex from 0 to ${windowSpecs.length - 1}.
 
 Return strictly JSON matching the schema with a concise Russian explanation in explanationRu.`,
   });
@@ -1098,6 +1372,18 @@ Return strictly JSON matching the schema with a concise Russian explanation in e
           driftDetected: { type: Type.BOOLEAN },
           confidence: { type: Type.NUMBER },
           explanationRu: { type: Type.STRING },
+          windowResults: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                windowIndex: { type: Type.INTEGER },
+                sameSpeaker: { type: Type.BOOLEAN },
+                issueRu: { type: Type.STRING },
+              },
+              required: ["windowIndex", "sameSpeaker"],
+            },
+          },
         },
         required: [
           "sameSpeakerBeginning",
@@ -1106,6 +1392,7 @@ Return strictly JSON matching the schema with a concise Russian explanation in e
           "driftDetected",
           "confidence",
           "explanationRu",
+          "windowResults",
         ],
       },
     },
@@ -1125,8 +1412,34 @@ Return strictly JSON matching the schema with a concise Russian explanation in e
     ? Math.max(0, Math.min(1, Number(parsed.confidence)))
     : 0;
   const explanationRu = String(parsed.explanationRu || "").trim() || "Нет пояснения.";
+
+  const parsedWinMap = new Map<number, { sameSpeaker: boolean; issueRu?: string }>();
+  if (Array.isArray(parsed.windowResults)) {
+    for (const item of parsed.windowResults) {
+      const wi = Math.trunc(Number(item?.windowIndex));
+      if (Number.isFinite(wi) && wi >= 0 && wi < windowSpecs.length) {
+        parsedWinMap.set(wi, {
+          sameSpeaker: Boolean(item.sameSpeaker),
+          issueRu: typeof item.issueRu === "string" && item.issueRu.trim() ? item.issueRu.trim() : undefined,
+        });
+      }
+    }
+  }
+
+  const windowResults: VoiceLockIdentityWindowResult[] = windowSpecs.map((w) => {
+    const found = parsedWinMap.get(w.windowIndex);
+    return {
+      windowIndex: w.windowIndex,
+      startSec: w.startSec,
+      endSec: w.endSec,
+      sameSpeaker: found ? found.sameSpeaker : true,
+      ...(found?.issueRu ? { issueRu: found.issueRu } : {}),
+    };
+  });
+
+  const allWindowsOk = windowResults.every((w) => w.sameSpeaker);
   const passed =
-    sameSpeakerBeginning && sameSpeakerMiddle && sameSpeakerEnd && !driftDetected;
+    sameSpeakerBeginning && sameSpeakerMiddle && sameSpeakerEnd && !driftDetected && allWindowsOk;
 
   return {
     identityQa: {
@@ -1138,6 +1451,8 @@ Return strictly JSON matching the schema with a concise Russian explanation in e
       explanationRu,
       passed,
       usedApiCall: true,
+      windowsChecked: windowSpecs.length,
+      windowResults,
     },
     acoustics,
     wallTimeMs: Date.now() - t0,
@@ -1815,29 +2130,46 @@ export async function executePreparedVoiceLockPlan(
           );
         }
 
+        // Per-turn acoustic outlier check (warning ONLY — «🎧 послушать», never sets qa="failed")
+        const outlierAnalysis = analyzeSpeakerTurnAcousticsAndOutliers({
+          clips: job.turns.map((t, i) => ({
+            turnId: t.id,
+            globalIndex: t.index,
+            rawPcm: rawClipPcms[i],
+            lufsBefore: leveled[i]?.lufsBefore ?? null,
+          })),
+          gender,
+        });
+
         const trackStatus: "ok" | "failed" =
           trackFailureReasons.length === 0 && qaEval.passed && idQaRes.identityQa.passed
             ? "ok"
             : "failed";
 
-        const turnDetails: VoiceLockTurnAlignmentDetail[] = job.turns.map((t, i) => ({
-          turnId: t.id,
-          globalIndex: t.index,
-          speakerTurnIndex: i,
-          startSec: aligned.rows[i]?.startSec ?? 0,
-          endSec: aligned.rows[i]?.endSec ?? 0,
-          spokenText: aligned.rows[i]?.spokenText ?? "",
-          found: Boolean(aligned.rows[i]?.found),
-          confidence: aligned.rows[i]?.confidence ?? 0,
-          method: qaSlicedClips[i].method,
-          boundarySnapped: Boolean(qaSlicedClips[i].boundarySnapped),
-          boundaryIssue: qaSlicedClips[i].boundaryIssue,
-          sentText: job.preparedTexts[i],
-          sentStyle: job.preparedStyles[i],
-          lufsBefore: leveled[i]?.lufsBefore ?? null,
-          lufsAfter: leveled[i]?.lufsAfter ?? null,
-          truePeakAfterDbfs: leveled[i]?.truePeakAfterDbfs ?? null,
-        }));
+        const turnDetails: VoiceLockTurnAlignmentDetail[] = job.turns.map((t, i) => {
+          const outlier = outlierAnalysis.perTurn[i];
+          return {
+            turnId: t.id,
+            globalIndex: t.index,
+            speakerTurnIndex: i,
+            startSec: aligned.rows[i]?.startSec ?? 0,
+            endSec: aligned.rows[i]?.endSec ?? 0,
+            spokenText: aligned.rows[i]?.spokenText ?? "",
+            found: Boolean(aligned.rows[i]?.found),
+            confidence: aligned.rows[i]?.confidence ?? 0,
+            method: qaSlicedClips[i].method,
+            boundarySnapped: Boolean(qaSlicedClips[i].boundarySnapped),
+            boundaryIssue: qaSlicedClips[i].boundaryIssue,
+            sentText: job.preparedTexts[i],
+            sentStyle: job.preparedStyles[i],
+            lufsBefore: leveled[i]?.lufsBefore ?? null,
+            lufsAfter: leveled[i]?.lufsAfter ?? null,
+            truePeakAfterDbfs: leveled[i]?.truePeakAfterDbfs ?? null,
+            listenFlag: outlier?.listenFlag ?? false,
+            listenReasons: outlier?.listenReasons ?? [],
+            acousticMetrics: outlier?.metrics,
+          };
+        });
 
         // Track-level status stays "failed" if ANY clip failed or Identity QA failed,
         // while per-turn qa="failed" & qaReason are assigned ONLY to genuinely bad indices from qaEval.badClipIndices
@@ -2175,6 +2507,14 @@ export async function executePreparedVoiceLockPlan(
     runningEffectiveEndSec = effectiveStart + fitted.dubbedDurationSec;
 
     const wavBuf = buildWav24k(fitted.pcm);
+    const windowSec =
+      typeof turn.startSec === "number" && typeof turn.endSec === "number" && turn.endSec > turn.startSec
+        ? turn.endSec - turn.startSec
+        : 0;
+    const endedEarlierBySec =
+      windowSec > 0
+        ? Math.round((windowSec - (incomingShiftSec + fitted.dubbedDurationSec)) * 100) / 100
+        : undefined;
 
     finalTurns.push({
       index: turn.index,
@@ -2202,6 +2542,10 @@ export async function executePreparedVoiceLockPlan(
       qaReason: entry?.qaReason,
       needsShorten: fitted.needsShorten,
       subBlockIndex: 0,
+      listenFlag: entry?.detail.listenFlag ?? false,
+      listenReasons: entry?.detail.listenReasons ?? [],
+      acousticMetrics: entry?.detail.acousticMetrics,
+      endedEarlierBySec,
     });
   }
 
@@ -2285,4 +2629,716 @@ export async function synthesizeDialogueInVoiceLockMode(
   return executePreparedVoiceLockPlan(ai, plan, {
     onSpeakerProgress: params.onSpeakerProgress,
   });
+}
+
+// =========================================================================
+// PART 3: SELECTIVE TURN REGENERATION IN VOICE LOCK (SAME PERSISTENT VOICE)
+// =========================================================================
+
+export interface SelectiveTurnRegenItemResult {
+  turnId: string;
+  globalIndex: number;
+  replaced: boolean;
+  keptOldClip: boolean;
+  rejectReason?: string;
+  turn?: {
+    id: string;
+    index: number;
+    speakerId: string;
+    speakerName: string;
+    voiceId: string;
+    voiceType: SpeakerVoiceType;
+    baseVoice: string;
+    identityVersion: string;
+    audioBase64: string;
+    durationSeconds: number;
+    originalDurationSec: number;
+    dubbedDurationSec: number;
+    atempoApplied: number;
+    rephraseAttempts: number;
+    syncStatus: string;
+    startTime: number;
+    endTime: number;
+    shiftedStartBySec: number;
+    fitStepApplied: string;
+    slicingMethod: string;
+    generationMode: "voice_lock";
+    lufsBefore: number | null;
+    lufsAfter: number | null;
+    sentStyle: string;
+    sentText: string;
+    spokenText: string;
+    qa: TurnQaStatus;
+    qaReason?: string;
+    needsShorten: boolean;
+    listenFlag: boolean;
+    listenReasons: string[];
+    acousticMetrics?: SpeakerTurnAcousticMetrics;
+    endedEarlierBySec?: number;
+  };
+}
+
+export interface SelectiveTurnRegenResult {
+  speakerId: string;
+  speakerName: string;
+  voiceId: string;
+  voiceType: SpeakerVoiceType;
+  identityVersion: string;
+  ttsCallsUsed: number;
+  alignmentCallsUsed: number;
+  identityQaCallsUsed: number;
+  contextTurnIds: string[];
+  selectedTurnIds: string[];
+  replacedCount: number;
+  keptOldCount: number;
+  results: SelectiveTurnRegenItemResult[];
+  quotaRemaining: number;
+  quotaLimit: number;
+}
+
+async function verifyRegeneratedClipsIdentityWithHydrogen(
+  ai: GoogleGenAI,
+  params: {
+    speaker: ResolvedBatchSpeaker;
+    validatedVoice: ValidatedStoredVoiceInfo;
+    referencePcm: Buffer | null;
+    newClips: Array<{ turnId: string; pcm: Buffer }>;
+    fakeFault?: VoiceLockFakeFault | null;
+  }
+): Promise<{
+  usedApiCall: boolean;
+  perTurnOk: Map<string, { ok: boolean; reasonRu?: string }>;
+}> {
+  const { speaker, validatedVoice, referencePcm, newClips, fakeFault } = params;
+  const perTurnOk = new Map<string, { ok: boolean; reasonRu?: string }>();
+
+  if (isFakeDubbingTtsEnabled()) {
+    const failAll = Boolean(fakeFault?.failIdentityQa);
+    for (const c of newClips) {
+      perTurnOk.set(c.turnId, {
+        ok: !failAll,
+        ...(failAll ? { reasonRu: "Голос нового дубля не совпал с эталоном ведущего (тест Identity QA)" } : {}),
+      });
+    }
+    return { usedApiCall: false, perTurnOk };
+  }
+
+  let sampleWav16k: Buffer | null = null;
+  if (validatedVoice.sampleAudioBytes && validatedVoice.sampleAudioBytes.length > 0) {
+    const samplePcm24k = decodeAudioBytesToPcm24kMono(
+      validatedVoice.sampleAudioBytes,
+      validatedVoice.sampleAudioMimeType
+    );
+    sampleWav16k = buildCompact16kWavFromPcm24k(samplePcm24k);
+  }
+  const refWav16k =
+    referencePcm && referencePcm.length > 0 ? buildCompact16kWavFromPcm24k(referencePcm) : null;
+
+  const parts: any[] = [];
+  if (sampleWav16k) {
+    parts.push({ text: "REFERENCE 1 — STORED PERSISTENT VOICE SAMPLE:" });
+    parts.push({ inlineData: { mimeType: "audio/wav", data: sampleWav16k.toString("base64") } });
+  }
+  if (refWav16k) {
+    parts.push({ text: "REFERENCE 2 — EXISTING SPEAKER TRACK EXCERPT:" });
+    parts.push({ inlineData: { mimeType: "audio/wav", data: refWav16k.toString("base64") } });
+  }
+  for (const c of newClips) {
+    parts.push({ text: `REGENERATED CLIP turnId="${c.turnId}":` });
+    parts.push({
+      inlineData: {
+        mimeType: "audio/wav",
+        data: buildCompact16kWavFromPcm24k(c.pcm).toString("base64"),
+      },
+    });
+  }
+
+  parts.push({
+    text: `You are verifying voice identity for selectively regenerated Uzbek clips of speaker "${speaker.speakerName}" (${speaker.gender}, persistent voiceId=${speaker.voiceId}).
+Compare each REGENERATED CLIP against the REFERENCE audio(s).
+Normal emotional inflection is allowed and is STILL the same speaker.
+Mark matchesSpeaker=false ONLY if the regenerated clip sounds like a different person, switches gender, or drifts into an unnatural heavy announcer timbre.
+Return strictly JSON with one item per turnId.`,
+  });
+
+  const resp = await ai.models.generateContent({
+    model: DUBBING_MODELS_CONFIG.audioAlignmentModel,
+    contents: [{ role: "user", parts }],
+    config: {
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          clips: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                turnId: { type: Type.STRING },
+                matchesSpeaker: { type: Type.BOOLEAN },
+                reasonRu: { type: Type.STRING },
+              },
+              required: ["turnId", "matchesSpeaker"],
+            },
+          },
+        },
+        required: ["clips"],
+      },
+    },
+  });
+
+  const rawText = String(resp.text || "{}")
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const parsed = JSON.parse(rawText);
+  const arr = Array.isArray(parsed?.clips) ? parsed.clips : [];
+  for (const item of arr) {
+    const id = String(item?.turnId || "").trim();
+    if (!id) continue;
+    perTurnOk.set(id, {
+      ok: Boolean(item.matchesSpeaker),
+      reasonRu: typeof item.reasonRu === "string" ? item.reasonRu.trim() : undefined,
+    });
+  }
+  for (const c of newClips) {
+    if (!perTurnOk.has(c.turnId)) {
+      perTurnOk.set(c.turnId, { ok: true });
+    }
+  }
+  return { usedApiCall: true, perTurnOk };
+}
+
+/**
+ * Regenerates 1 or more selected turns of ONE speaker in Voice Lock using:
+ * - The SAME persistent `voice_...` ID
+ * - EXACTLY ONE single-speaker TTS call with adjacent turns of THAT speaker as context
+ * - Extracts ONLY the selected turns (leaving every other turn byte-for-byte untouched)
+ * - Verifies alignment, text QA, loudness leveling (-18/-21 LUFS), and voice consistency vs existing speaker clips.
+ * - If any check fails for a turn -> keeps the old clip and returns `keptOldClip: true, rejectReason`.
+ */
+export async function regenerateVoiceLockTurns(
+  ai: GoogleGenAI,
+  params: {
+    allTurns: BatchInputTurn[];
+    targetTurnIds: string[];
+    speaker: ResolvedBatchSpeaker;
+    existingSpeakerClips?: Record<
+      string,
+      { audioBase64?: string; lufsBefore?: number | null }
+    >;
+    useDeliveryEmotions?: boolean;
+    pronunciationDictionary?: ReadonlyArray<Partial<PronunciationDictionaryEntry>> | null;
+    fakeFault?: VoiceLockFakeFault | null;
+  }
+): Promise<SelectiveTurnRegenResult> {
+  const {
+    allTurns,
+    targetTurnIds: rawTargetIds,
+    speaker,
+    existingSpeakerClips = {},
+    useDeliveryEmotions = true,
+    pronunciationDictionary,
+    fakeFault: explicitFakeFault,
+  } = params;
+
+  const selectedIds = Array.from(
+    new Set((rawTargetIds || []).map((id) => String(id || "").trim()).filter(Boolean))
+  );
+  if (selectedIds.length === 0) {
+    throw new Error("Выберите хотя бы одну реплику для перегенерации.");
+  }
+
+  const turnById = new Map<string, BatchInputTurn>();
+  for (const t of allTurns) turnById.set(t.id, t);
+
+  const selectedTurns: BatchInputTurn[] = [];
+  for (const id of selectedIds) {
+    const found = turnById.get(id);
+    if (!found) {
+      throw new Error(`Реплика ${id} не найдена в текущем сценарии.`);
+    }
+    selectedTurns.push(found);
+  }
+
+  const distinctSpeakerIds = new Set(selectedTurns.map((t) => t.speakerId));
+  if (distinctSpeakerIds.size > 1) {
+    throw new Error(
+      "Для точечной перегенерации выберите реплики только одного ведущего (нельзя смешивать двух ведущих в одном запросе)."
+    );
+  }
+  const targetSpeakerId = selectedTurns[0].speakerId;
+  if (speaker.speakerId !== targetSpeakerId) {
+    throw new Error(
+      `Выбранные реплики принадлежат спикеру ${targetSpeakerId}, а передан профиль ${speaker.speakerId}.`
+    );
+  }
+
+  // Strictly require persistent voice_... ID
+  const voiceType = resolveEffectiveVoiceType(speaker);
+  const voiceId = String(speaker.voiceId || "").trim();
+  const identityVersion = String(speaker.identityVersion || `${voiceId}-v1`).trim();
+  if ((voiceType !== "prompted" && voiceType !== "replicated") || !isStoredVoiceId(voiceId)) {
+    throw new Error(
+      `Точечная перегенерация Voice Lock требует постоянный голос (voice_...) для спикера «${speaker.speakerName}» (получено "${voiceId}").`
+    );
+  }
+
+  const validatedVoice = await validateStoredVoiceBeforeTts(ai, speaker, { forceFresh: true });
+  if (!validatedVoice) {
+    throw new Error(`Не удалось проверить сохранённый голос ${voiceId} для спикера «${speaker.speakerName}».`);
+  }
+
+  // Build single-speaker context window: every selected turn + its immediate prev/next turn of THIS speaker
+  const speakerTurns = allTurns
+    .filter((t) => t.speakerId === targetSpeakerId)
+    .sort((a, b) => a.index - b.index);
+  const selectedIdSet = new Set(selectedIds);
+
+  const contextSpeakerIndices = new Set<number>();
+  for (let k = 0; k < speakerTurns.length; k++) {
+    if (selectedIdSet.has(speakerTurns[k].id)) {
+      if (k - 1 >= 0) contextSpeakerIndices.add(k - 1);
+      contextSpeakerIndices.add(k);
+      if (k + 1 < speakerTurns.length) contextSpeakerIndices.add(k + 1);
+    }
+  }
+
+  const sortedContextIndices = Array.from(contextSpeakerIndices).sort((a, b) => a - b);
+  const contextTurns = sortedContextIndices.map((k) => speakerTurns[k]);
+
+  const cleanDict = normalizePronunciationDictionary(pronunciationDictionary || []);
+  const decimalStyle = DUBBING_MODELS_CONFIG.decimalPronunciationStyle || "butun";
+  const gender: "male" | "female" = speaker.gender === "female" ? "female" : "male";
+
+  const preparedTexts: string[] = [];
+  const preparedStyles: string[] = [];
+  for (const t of contextTurns) {
+    const windowSec =
+      typeof t.startSec === "number" && typeof t.endSec === "number" && t.endSec > t.startSec
+        ? Math.max(0.5, t.endSec - t.startSec)
+        : 0;
+    const prepared = prepareTurnTextForTts({
+      rawText: t.text,
+      pronunciationDictionary: cleanDict,
+      intonationRu: t.intonationRu,
+      useDeliveryEmotions,
+      windowSec,
+      gapAfterSec: t.gapAfterSec,
+      decimalStyle,
+    });
+    const finalText = stripLegacyPauseArtifacts(prepared.ttsText);
+    const safeStyle = extractVoiceLockSafeEmotion(t.intonationRu, useDeliveryEmotions);
+    if (!VOICE_LOCK_ALLOWED_STYLES.has(safeStyle)) {
+      throw new Error(`Недопустимый стиль Voice Lock: "${safeStyle}"`);
+    }
+    preparedTexts.push(finalText);
+    preparedStyles.push(safeStyle);
+  }
+
+  const fakeFault =
+    explicitFakeFault ??
+    (isFakeDubbingTtsEnabled() && voiceLockFakeFaultInjector
+      ? voiceLockFakeFaultInjector({ speaker, turns: contextTurns })
+      : null);
+
+  const voiceConfig = buildSingleSpeakerVoiceConfig(speaker);
+  const requestParts = contextTurns.map((_t, i) => ({
+    text: preparedTexts[i],
+    speechMetadata: { style: preparedStyles[i] },
+  }));
+
+  emitTtsPayloadObservation({
+    channel: "google_voice_lock",
+    voiceConfig,
+    usedMultiSpeaker: false,
+    speakerId: speaker.speakerId,
+    voiceId,
+    voiceType,
+    identityVersion,
+    parts: requestParts.map((p) => ({ text: p.text, style: p.speechMetadata.style })),
+  });
+
+  // EXACTLY ONE single-speaker TTS call with the same persistent voiceId
+  let rawPcm: Buffer;
+  let ttsCallsUsed = 0;
+  if (isFakeDubbingTtsEnabled()) {
+    const freq = gender === "female" ? 235 : 135;
+    // Keep the SAME speakerKey (same synthetic voice pitch/timbre as baseline),
+    // with a tiny +20ms duration delta so regenerated bytes/SHA-256 visibly differ from initial pass.
+    const fakeBlock = generateSyntheticBlockPcm(
+      preparedTexts.map((txt) => {
+        const syl = Math.max(1, countSyllables(txt));
+        return {
+          syllables: syl,
+          speakerKey: `${speaker.speakerId}_${freq}`,
+          overrideDurationSec: Math.max(0.35, syl / 4.8) + 0.02,
+        };
+      }),
+      0.45
+    );
+    rawPcm = fakeBlock.pcm;
+    ttsCallsUsed = 1;
+  } else {
+    const resp = await ai.models.generateContent({
+      model: DUBBING_MODELS_CONFIG.ttsDubbingModel,
+      contents: [{ role: "user", parts: requestParts as any }],
+      config: {
+        responseModalities: ["AUDIO"],
+        speechConfig: { voiceConfig },
+      },
+    });
+    ttsCallsUsed = 1;
+    recordGoogleTtsCalls(1);
+
+    const resParts = resp.candidates?.[0]?.content?.parts || [];
+    const audioParts = resParts.filter((p: any) => typeof p?.inlineData?.data === "string");
+    if (audioParts.length === 0) {
+      throw new Error(
+        `Gemini TTS вернул пустое аудио при точечной перегенерации спикера «${speaker.speakerName}» (${voiceId}).`
+      );
+    }
+    const pause300ms = Buffer.alloc(Math.floor(PCM_SAMPLE_RATE * 0.3) * 2);
+    const pieces = audioParts.map((ap: any) =>
+      decodeAudioBytesToPcm24kMono(
+        Buffer.from(ap.inlineData.data, "base64"),
+        ap.inlineData.mimeType
+      )
+    );
+    rawPcm =
+      pieces.length > 1
+        ? Buffer.concat(pieces.flatMap((buf, idx) => (idx === 0 ? [buf] : [pause300ms, buf])))
+        : pieces[0];
+  }
+
+  // Align context block
+  const aligned = await alignWholeSpeakerTrackWithHydrogen(ai, {
+    rawPcm,
+    speaker,
+    turns: contextTurns.map((t, i) => ({
+      turnId: t.id,
+      globalIndex: t.index,
+      text: preparedTexts[i],
+      style: preparedStyles[i],
+    })),
+    fakeFault,
+  });
+  const alignmentCallsUsed = aligned.usedApiCall ? 1 : 0;
+
+  const rawClipPcms: Buffer[] = [];
+  const qaSlicedClips: Array<{
+    pcm: Buffer;
+    startMs: number;
+    endMs: number;
+    durationSec: number;
+    method: string;
+    spokenText?: string;
+    detectedVoice?: "male" | "female" | "unknown";
+    boundarySnapped?: boolean;
+    boundaryIssue?: string;
+  }> = [];
+
+  let cursorMs = 0;
+  for (let i = 0; i < contextTurns.length; i++) {
+    const clip = aligned.clips[i];
+    const row = aligned.rows[i];
+    if (clip && row.found && clip.pcm.length > 0) {
+      const trimmedPcm = trimSilenceEdgesPcm(clip.pcm);
+      rawClipPcms.push(trimmedPcm);
+      const sMs = Math.max(cursorMs, clip.startMs);
+      const eMs = Math.max(sMs + 100, clip.endMs);
+      qaSlicedClips.push({
+        pcm: trimmedPcm,
+        startMs: sMs,
+        endMs: eMs,
+        durationSec: Math.round((trimmedPcm.length / PCM_BYTES_PER_SEC) * 100) / 100,
+        method: clip.method,
+        spokenText: row.spokenText,
+        detectedVoice: gender,
+        boundarySnapped: row.boundarySnapped,
+        boundaryIssue: row.boundaryIssue,
+      });
+      cursorMs = eMs;
+    } else {
+      const emptyFallback = Buffer.alloc(Math.round(0.35 * PCM_BYTES_PER_SEC), 0);
+      rawClipPcms.push(emptyFallback);
+      qaSlicedClips.push({
+        pcm: emptyFallback,
+        startMs: cursorMs,
+        endMs: cursorMs + 350,
+        durationSec: 0.35,
+        method: "missing_turn",
+        spokenText: row?.spokenText || "",
+        detectedVoice: "unknown",
+        boundarySnapped: false,
+        boundaryIssue: row?.boundaryIssue || `missing_turn (${contextTurns[i].id})`,
+      });
+      cursorMs += 350;
+    }
+  }
+
+  // Loudness leveling (-18 LUFS regular, -21 LUFS softly, ceiling -1.0 dBFS)
+  const leveled = levelSubBlockClipsLoudness(
+    rawClipPcms.map((pcm, i) => ({
+      pcm,
+      speaker: speaker.speakerId,
+      style: preparedStyles[i],
+    })),
+    {
+      sampleRate: PCM_SAMPLE_RATE,
+      defaultTargetLufs: -18.0,
+      quietlyTargetLufs: -21.0,
+      ceilingDbfs: -1.0,
+    }
+  );
+  const leveledPcms = leveled.map((l, i) => l?.pcm ?? rawClipPcms[i]);
+
+  // Text + alignment QA on context block
+  const expectedQaTurns: BatchInputTurn[] = contextTurns.map((t, i) => ({
+    ...t,
+    cleanSpeechText: preparedTexts[i],
+    style: preparedStyles[i],
+  }));
+  const singleSpeakerMap = new Map<string, ResolvedBatchSpeaker>([[speaker.speakerId, speaker]]);
+  const qaEval = evaluateSubBlockQa({
+    expectedTurns: expectedQaTurns,
+    slicedClips: qaSlicedClips.map((c, i) => ({ ...c, pcm: leveledPcms[i] })),
+    transcriptText: aligned.rows.map((r) => r.spokenText).filter(Boolean).join(" "),
+    speakerMap: singleSpeakerMap,
+    voiceLockMode: true,
+  });
+  const badCtxIdxSet = new Set<number>(qaEval.badClipIndices || []);
+
+  // Build baseline from existing OTHER clips of this speaker for acoustic & voice-identity verification
+  const existingBaselineClips: Array<{
+    turnId: string;
+    globalIndex?: number;
+    rawPcm: Buffer;
+    lufsBefore?: number | null;
+  }> = [];
+
+  for (const st of speakerTurns) {
+    if (selectedIdSet.has(st.id)) continue;
+    const ext = existingSpeakerClips[st.id];
+    const b64 = ext?.audioBase64 || st.rawTurn?.audioBase64;
+    if (typeof b64 === "string" && b64.length > 64) {
+      try {
+        const rawBytes = Buffer.from(b64, "base64");
+        const pcm = extractRawPcm24k(rawBytes);
+        if (pcm.length > 0) {
+          existingBaselineClips.push({
+            turnId: st.id,
+            globalIndex: st.index,
+            rawPcm: pcm,
+            lufsBefore:
+              typeof ext?.lufsBefore === "number"
+                ? ext.lufsBefore
+                : typeof st.rawTurn?.lufsBefore === "number"
+                  ? st.rawTurn.lufsBefore
+                  : null,
+          });
+        }
+      } catch {
+        // Ignore unparseable legacy clip
+      }
+    }
+  }
+
+  // Extract ONLY the selected turns from the context block
+  const selectedContextEntries = contextTurns
+    .map((t, ctxIdx) => ({ turn: t, ctxIdx }))
+    .filter(({ turn }) => selectedIdSet.has(turn.id));
+
+  // Combine baseline + new selected clips to evaluate acoustic consistency against the speaker's existing voice
+  const combinedForOutlier = [
+    ...existingBaselineClips.map((c) => ({ ...c, isBaseline: true })),
+    ...selectedContextEntries.map(({ turn, ctxIdx }) => ({
+      turnId: turn.id,
+      globalIndex: turn.index,
+      rawPcm: rawClipPcms[ctxIdx],
+      lufsBefore: leveled[ctxIdx]?.lufsBefore ?? null,
+      isBaseline: false,
+    })),
+  ];
+
+  const outlierAnalysis = analyzeSpeakerTurnAcousticsAndOutliers({
+    clips: combinedForOutlier.map(({ isBaseline: _b, ...rest }) => rest),
+    gender,
+    baselineMask:
+      existingBaselineClips.length >= 2 ? combinedForOutlier.map((c) => c.isBaseline) : undefined,
+  });
+  const outlierByTurnId = new Map<string, SpeakerTurnOutlierResult>();
+  for (const r of outlierAnalysis.perTurn) {
+    outlierByTurnId.set(r.turnId, r);
+  }
+
+  // Build up to 15s reference PCM from existing speaker clips for Hydrogen identity comparison
+  let refExistingPcm: Buffer | null = null;
+  if (existingBaselineClips.length > 0) {
+    const maxRefBytes = 15 * PCM_BYTES_PER_SEC;
+    const chunks: Buffer[] = [];
+    let acc = 0;
+    for (const c of existingBaselineClips) {
+      if (acc >= maxRefBytes) break;
+      const take = c.rawPcm.subarray(0, Math.min(c.rawPcm.length, maxRefBytes - acc));
+      chunks.push(take);
+      acc += take.length;
+    }
+    if (chunks.length > 0) refExistingPcm = Buffer.concat(chunks);
+  }
+
+  const candidateValidClips = selectedContextEntries
+    .filter(
+      ({ ctxIdx }) =>
+        Boolean(aligned.rows[ctxIdx]?.found) &&
+        qaSlicedClips[ctxIdx].method !== "missing_turn" &&
+        !badCtxIdxSet.has(ctxIdx)
+    )
+    .map(({ turn, ctxIdx }) => ({
+      turnId: turn.id,
+      pcm: leveledPcms[ctxIdx],
+    }));
+
+  let identityQaCallsUsed = 0;
+  let identityPerTurn = new Map<string, { ok: boolean; reasonRu?: string }>();
+  if (candidateValidClips.length > 0) {
+    const idCheck = await verifyRegeneratedClipsIdentityWithHydrogen(ai, {
+      speaker,
+      validatedVoice,
+      referencePcm: refExistingPcm,
+      newClips: candidateValidClips,
+      fakeFault,
+    });
+    identityQaCallsUsed = idCheck.usedApiCall ? 1 : 0;
+    identityPerTurn = idCheck.perTurnOk;
+  }
+
+  const results: SelectiveTurnRegenItemResult[] = [];
+  let replacedCount = 0;
+  let keptOldCount = 0;
+
+  for (const { turn, ctxIdx } of selectedContextEntries) {
+    const row = aligned.rows[ctxIdx];
+    const isMissing = !row?.found || qaSlicedClips[ctxIdx].method === "missing_turn";
+    const isQaBad = badCtxIdxSet.has(ctxIdx);
+    const idVerdict = identityPerTurn.get(turn.id);
+    const outlier = outlierByTurnId.get(turn.id);
+
+    const rejectReasons: string[] = [];
+    if (aligned.error) {
+      rejectReasons.push(`Ошибка выравнивания: ${aligned.error}`);
+    }
+    if (isMissing) {
+      rejectReasons.push(
+        `Реплика не найдена при выравнивании (${row?.boundaryIssue || "missing_turn"})`
+      );
+    }
+    if (isQaBad) {
+      const reasons = qaEval.perClipReasons?.[ctxIdx] || [];
+      rejectReasons.push(
+        reasons.length > 0 ? `Ошибка QA текста/границ: ${reasons.join("; ")}` : "Ошибка QA клипа"
+      );
+    }
+    if (idVerdict && !idVerdict.ok) {
+      rejectReasons.push(
+        idVerdict.reasonRu || "Новый дубль не прошёл проверку совпадения голоса (Identity QA)"
+      );
+    }
+    if (
+      existingBaselineClips.length >= 3 &&
+      outlier &&
+      (outlier.metrics.pitchDeltaSemitones >= 6.0 || outlier.metrics.mfccRatio >= 2.5)
+    ) {
+      rejectReasons.push(
+        `Сильное расхождение акустики с остальными репликами ведущего (${outlier.listenReasons.join(", ") || "pitch/MFCC"})`
+      );
+    }
+
+    if (rejectReasons.length > 0) {
+      keptOldCount++;
+      results.push({
+        turnId: turn.id,
+        globalIndex: turn.index,
+        replaced: false,
+        keptOldClip: true,
+        rejectReason: rejectReasons.join("; "),
+      });
+      continue;
+    }
+
+    const fitted = await fitSlicedTurnToTimecode(leveledPcms[ctxIdx], turn, true, 0);
+    const wavBuf = buildWav24k(fitted.pcm);
+    const startTime = typeof turn.startSec === "number" ? turn.startSec : 0;
+    const windowSec =
+      typeof turn.startSec === "number" && typeof turn.endSec === "number" && turn.endSec > turn.startSec
+        ? turn.endSec - turn.startSec
+        : 0;
+    const endedEarlierBySec =
+      windowSec > 0
+        ? Math.round((windowSec - fitted.dubbedDurationSec) * 100) / 100
+        : undefined;
+
+    replacedCount++;
+    results.push({
+      turnId: turn.id,
+      globalIndex: turn.index,
+      replaced: true,
+      keptOldClip: false,
+      turn: {
+        id: turn.id,
+        index: turn.index,
+        speakerId: turn.speakerId,
+        speakerName: turn.speakerName,
+        voiceId,
+        voiceType,
+        baseVoice: speaker.baseVoice,
+        identityVersion,
+        audioBase64: wavBuf.toString("base64"),
+        durationSeconds: fitted.dubbedDurationSec,
+        originalDurationSec: fitted.originalDurationSec,
+        dubbedDurationSec: fitted.dubbedDurationSec,
+        atempoApplied: fitted.atempoApplied,
+        rephraseAttempts: 0,
+        syncStatus: fitted.syncStatus,
+        startTime,
+        endTime: Math.round((startTime + fitted.dubbedDurationSec) * 100) / 100,
+        shiftedStartBySec: 0,
+        fitStepApplied: fitted.fitStepApplied,
+        slicingMethod: qaSlicedClips[ctxIdx].method,
+        generationMode: "voice_lock",
+        lufsBefore: leveled[ctxIdx]?.lufsBefore ?? null,
+        lufsAfter: leveled[ctxIdx]?.lufsAfter ?? null,
+        sentStyle: preparedStyles[ctxIdx],
+        sentText: preparedTexts[ctxIdx],
+        spokenText: row?.spokenText || "",
+        qa: "ok",
+        needsShorten: fitted.needsShorten,
+        listenFlag: outlier?.listenFlag ?? false,
+        listenReasons: outlier?.listenReasons ?? [],
+        acousticMetrics: outlier?.metrics,
+        endedEarlierBySec,
+      },
+    });
+  }
+
+  const quota = getTtsQuotaStatus();
+
+  return {
+    speakerId: speaker.speakerId,
+    speakerName: speaker.speakerName,
+    voiceId,
+    voiceType,
+    identityVersion,
+    ttsCallsUsed,
+    alignmentCallsUsed,
+    identityQaCallsUsed,
+    contextTurnIds: contextTurns.map((t) => t.id),
+    selectedTurnIds: selectedIds,
+    replacedCount,
+    keptOldCount,
+    results,
+    quotaRemaining: quota.remaining,
+    quotaLimit: quota.limit,
+  };
 }

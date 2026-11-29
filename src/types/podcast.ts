@@ -139,6 +139,34 @@ export interface DialogueTurn {
   validationNotes?: string;
   nonSpeechEvents?: string[];
   musicCue?: TurnMusicCue;
+  /** Warning flag («🎧 послушать») when >= 2 of 3 acoustic metrics deviate from speaker median. Never sets qa='failed'. */
+  listenFlag?: boolean;
+  listenReasons?: string[];
+  acousticMetrics?: {
+    f0MedHz: number;
+    medianF0Hz: number;
+    pitchDeltaSemitones: number;
+    lufsBefore: number | null;
+    medianLufsBefore: number | null;
+    lufsDeltaDb: number;
+    mfccDist: number;
+    medianMfccDist: number;
+    mfccRatio: number;
+    outlierCriteriaCount: number;
+  };
+  /** Seconds by which Uzbek clip finishes earlier than the Russian time window (>0 means shorter than window). */
+  endedEarlierBySec?: number;
+}
+
+export interface MuxLoudnessReport {
+  voiceLufs: number | null;
+  origRawNoSpeechLufs: number | null;
+  origNoSpeechLufs: number | null;
+  origUnderSpeechLufs: number | null;
+  finalLufs: number | null;
+  finalTruePeakDbtp: number | null;
+  duckTransitionMs: number;
+  backgroundMode: 'smart_ducking' | 'mute_speech_keep_music' | 'voice_only';
 }
 
 export interface MultiSpeakerProject {

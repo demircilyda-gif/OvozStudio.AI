@@ -157,6 +157,21 @@ export interface BatchSynthesizedTurnResult {
   qaReason?: string;
   needsShorten: boolean;
   subBlockIndex: number;
+  listenFlag?: boolean;
+  listenReasons?: string[];
+  acousticMetrics?: {
+    f0MedHz: number;
+    medianF0Hz: number;
+    pitchDeltaSemitones: number;
+    lufsBefore: number | null;
+    medianLufsBefore: number | null;
+    lufsDeltaDb: number;
+    mfccDist: number;
+    medianMfccDist: number;
+    mfccRatio: number;
+    outlierCriteriaCount: number;
+  };
+  endedEarlierBySec?: number;
 }
 
 export interface SubBlockQaEvaluation {

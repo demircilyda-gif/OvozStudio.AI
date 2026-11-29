@@ -359,3 +359,86 @@ export function resolveVoicesForImportedScript(params: {
     turns: mappedTurns,
   };
 }
+
+export const SHORT_TURN_THRESHOLD_SEC = 1.5;
+
+/**
+ * Counts Uzbek/Russian/Latin syllables (matching server countSyllables) for client-side
+ * speaking pace & expansion syllable target calculations.
+ */
+export function countUzbekSyllablesClient(text: string): number {
+  const clean = String(text || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\[[^\]]+\]/g, ' ')
+    .trim();
+  if (!clean) return 0;
+  const vowels = clean.match(/[aeiouyаеёиоуыэюяўқғҳAEIOUYАЕЁИОУЫЭЮЯЎ]/g);
+  // Count true vowels only (excluding consonants қғҳ if matched accidentally — keep strictly vowels)
+  const strictVowels = clean.match(/[aeiouyаеёиоуыэюяAEIOUYАЕЁИОУЫЭЮЯ]/g);
+  return strictVowels ? strictVowels.length : vowels ? vowels.length : 0;
+}
+
+export interface ShortTurnInfo {
+  windowSec: number;
+  dubbedDurationSec: number;
+  endedEarlierBySec: number;
+  isShortTurn: boolean;
+  turnPaceSyllablesPerSec: number;
+  currentSyllables: number;
+  targetAdditionalSyllables: number;
+  targetTotalSyllables: number;
+}
+
+/**
+ * Checks whether an Uzbek dubbed turn finishes noticeably earlier than its original Russian window
+ * (`endedEarlierBySec >= 1.5s`). Also estimates how many syllables to add at this turn's pace.
+ */
+export function computeShortTurnInfo(turn: {
+  startSec?: number;
+  endSec?: number;
+  dubbedDurationSec?: number;
+  durationSeconds?: number;
+  shiftedStartBySec?: number;
+  text?: string;
+}): ShortTurnInfo | null {
+  const startSec = typeof turn.startSec === 'number' && Number.isFinite(turn.startSec) ? turn.startSec : null;
+  const endSec = typeof turn.endSec === 'number' && Number.isFinite(turn.endSec) ? turn.endSec : null;
+  const dubbedDurationSec =
+    typeof turn.dubbedDurationSec === 'number' && Number.isFinite(turn.dubbedDurationSec) && turn.dubbedDurationSec > 0
+      ? turn.dubbedDurationSec
+      : typeof turn.durationSeconds === 'number' && Number.isFinite(turn.durationSeconds) && turn.durationSeconds > 0
+        ? turn.durationSeconds
+        : null;
+
+  if (startSec === null || endSec === null || endSec <= startSec || dubbedDurationSec === null) {
+    return null;
+  }
+
+  const windowSec = Math.round((endSec - startSec) * 100) / 100;
+  const shiftSec =
+    typeof turn.shiftedStartBySec === 'number' && Number.isFinite(turn.shiftedStartBySec)
+      ? Math.max(0, turn.shiftedStartBySec)
+      : 0;
+  const endedEarlierBySec = Math.round((windowSec - (shiftSec + dubbedDurationSec)) * 100) / 100;
+  const isShortTurn = endedEarlierBySec >= SHORT_TURN_THRESHOLD_SEC;
+
+  const currentSyllables = Math.max(1, countUzbekSyllablesClient(turn.text || ''));
+  const rawPace = currentSyllables / Math.max(0.4, dubbedDurationSec);
+  const turnPaceSyllablesPerSec = Math.round(Math.max(2.5, Math.min(8.5, rawPace)) * 100) / 100;
+  const targetAdditionalSyllables = isShortTurn
+    ? Math.max(2, Math.round(endedEarlierBySec * turnPaceSyllablesPerSec))
+    : 0;
+  const targetTotalSyllables = currentSyllables + targetAdditionalSyllables;
+
+  return {
+    windowSec,
+    dubbedDurationSec: Math.round(dubbedDurationSec * 100) / 100,
+    endedEarlierBySec,
+    isShortTurn,
+    turnPaceSyllablesPerSec,
+    currentSyllables,
+    targetAdditionalSyllables,
+    targetTotalSyllables,
+  };
+}
+

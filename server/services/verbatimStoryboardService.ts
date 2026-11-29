@@ -1144,6 +1144,136 @@ export async function rephraseTurnShorterViaLlm(
 }
 
 /**
+ * Part 5: Suggests 2 naturally longer Uzbek phrasings when a dubbed clip finishes
+ * earlier than the Russian window by >= 1.5s.
+ * Keeps exact meaning, adds ZERO new facts, expands by roughly N syllables.
+ * Never auto-replaces — returns 2 options for user selection.
+ */
+export async function suggestLongerTurnOptionsViaLlm(
+  ai: GoogleGenAI,
+  params: {
+    originalTextRu?: string;
+    currentUzbekText: string;
+    endedEarlierBySec: number;
+    dubbedDurationSec?: number;
+    targetAdditionalSyllables?: number;
+    speakerGender?: "female" | "male";
+    intonationRu?: string;
+    inlineTags?: string[];
+  }
+): Promise<{
+  options: [string, string];
+  currentSyllables: number;
+  targetAdditionalSyllables: number;
+  targetTotalSyllables: number;
+  modelUsed: string;
+}> {
+  const currentText = String(params.currentUzbekText || "").trim();
+  const currentSyllables = Math.max(1, countSyllables(currentText));
+  const dubbedDur =
+    typeof params.dubbedDurationSec === "number" && params.dubbedDurationSec > 0.3
+      ? params.dubbedDurationSec
+      : Math.max(1, currentSyllables / 4.8);
+  const pace = Math.max(2.5, Math.min(8.5, currentSyllables / dubbedDur));
+  const addN =
+    typeof params.targetAdditionalSyllables === "number" && params.targetAdditionalSyllables > 0
+      ? Math.round(params.targetAdditionalSyllables)
+      : Math.max(2, Math.round(Math.max(0.5, params.endedEarlierBySec) * pace));
+  const targetTotal = currentSyllables + addN;
+
+  // Deterministic offline response in DUBBING_FAKE_TTS=1 test mode (zero live API calls)
+  if (process.env.DUBBING_FAKE_TTS === "1") {
+    const cleanBase = currentText.replace(/[.!?]+$/, "").trim();
+    const opt1 = `${cleanBase}, rostdan ham juda qulay va tushunarli ishlaydi.`;
+    const opt2 = `Ochig'ini aytsam, ${cleanBase.charAt(0).toLowerCase()}${cleanBase.slice(1)}, buni o'zingiz ham darrov sezasiz.`;
+    return {
+      options: [opt1, opt2],
+      currentSyllables,
+      targetAdditionalSyllables: addN,
+      targetTotalSyllables: targetTotal,
+      modelUsed: "fake",
+    };
+  }
+
+  const origLine = params.originalTextRu
+    ? `Исходный русский текст (ориентир по смыслу): «${params.originalTextRu}»\n`
+    : "";
+  const intonationLine = params.intonationRu
+    ? `Подача/интонация ведущего: ${params.intonationRu}\n`
+    : "";
+
+  const prompt = `Узбекская реплика дубляжа закончилась раньше русского окна на ${params.endedEarlierBySec.toFixed(1)} с.
+Нужно сделать её чуть более развёрнутой и разговорной, примерно на +${addN} слогов длиннее (ориентир: около ${targetTotal} слогов вместо текущих ${currentSyllables} слогов).
+
+СТРОГИЕ ПРАВИЛА:
+1. Язык: живой естественный разговорный узбекский (латиница, как в YouTube-обзоре машин, без канцелярита).
+2. Сохрани ТОЧНЫЙ смысл исходной реплики и НЕ добавляй никаких новых фактов, цифр, характеристик или утверждений, которых нет в оригинале!
+3. Расширяй только за счёт естественной разговорной формулировки, плавных связок и чуть более полных оборотов того же смысла.
+4. Не добавляй ремарки в скобках. Если в исходной реплике есть теги вроде <laugh> или <sigh>, сохрани их.
+5. Предложи ровно 2 РАЗНЫХ живых варианта на выбор.
+
+${origLine}${intonationLine}Текущая узбекская реплика (${currentSyllables} слогов): «${currentText}»`;
+
+  const modelName = DUBBING_MODELS_CONFIG.audioAlignmentModel; // gemini-4-hydrogen
+  const response = await ai.models.generateContent({
+    model: modelName,
+    contents: prompt,
+    config: {
+      temperature: 0.6,
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          options: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+        },
+        required: ["options"],
+      },
+    },
+  });
+
+  const rawText = String(response.text || "{}")
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const parsed = JSON.parse(rawText);
+  const rawOptions = Array.isArray(parsed?.options)
+    ? parsed.options
+        .map((s: any) => sanitizeDocumentedTtsTags(String(s || "").trim()))
+        .filter((s: string) => s.length > 0)
+    : [];
+
+  const restoreTags = (txt: string) => {
+    let out = txt;
+    for (const tag of params.inlineTags || []) {
+      if (
+        (tag === "<laugh>" || tag === "<sigh>" || tag === "<breath>" || tag === "<cough>") &&
+        !out.toLowerCase().includes(tag.toLowerCase())
+      ) {
+        out = `${out} ${tag}`.trim();
+      }
+    }
+    return out;
+  };
+
+  const opt1 = restoreTags(rawOptions[0] || currentText);
+  const opt2 = restoreTags(
+    rawOptions[1] && rawOptions[1] !== opt1 ? rawOptions[1] : `${currentText} — mana shunday.`
+  );
+
+  return {
+    options: [opt1, opt2],
+    currentSyllables,
+    targetAdditionalSyllables: addN,
+    targetTotalSyllables: targetTotal,
+    modelUsed: modelName,
+  };
+}
+
+/**
  * Extracts structured JSON storyboard directly from an ACTIVE Gemini Files API video
  * using DUBBING_MODELS_CONFIG.videoUnderstandingModels (`gemini-4-argon` -> `gemini-4-hydrogen` -> `gemini-3.8-flash`)
  * and `responseSchema`:
@@ -1913,12 +2043,283 @@ export function generateSrtFromTurns(
   return blocks.join("\n\n") + "\n";
 }
 
+export interface MuxLoudnessReport {
+  voiceLufs: number | null;
+  origRawNoSpeechLufs: number | null;
+  origNoSpeechLufs: number | null;
+  origUnderSpeechLufs: number | null;
+  finalLufs: number | null;
+  finalTruePeakDbtp: number | null;
+  duckTransitionMs: number;
+  backgroundMode: "smart_ducking" | "mute_speech_keep_music" | "voice_only";
+}
+
+export interface MuxDubbedVideoResult {
+  outMp4Path: string;
+  loudnessReport: MuxLoudnessReport;
+}
+
+const MUX_SAMPLE_RATE = 48000;
+const MUX_CHANNELS = 2;
+const MUX_BYTES_PER_FRAME = MUX_CHANNELS * 2; // 16-bit stereo = 4 bytes/frame
+const MUX_BYTES_PER_SEC = MUX_SAMPLE_RATE * MUX_BYTES_PER_FRAME;
+const DUCK_RAMP_MS = 200; // Smooth 200ms raised-cosine transition (strictly within 150-250ms)
+const TARGET_ORIG_NOSPEECH_LUFS = -22.0;
+const DUCK_UNDER_SPEECH_DB = -15.0; // -22 LUFS - 15 dB = -37 LUFS under speech
+
+function buildStereo48kWavBuffer(pcmStereo48k: Buffer): Buffer {
+  const header = Buffer.alloc(44);
+  const dataSize = pcmStereo48k.length;
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(MUX_CHANNELS, 22);
+  header.writeUInt32LE(MUX_SAMPLE_RATE, 24);
+  header.writeUInt32LE(MUX_BYTES_PER_SEC, 28);
+  header.writeUInt16LE(MUX_BYTES_PER_FRAME, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(dataSize, 40);
+  return Buffer.concat([header, pcmStereo48k]);
+}
+
+async function measureAudioEbur128(
+  ffmpegBin: string,
+  filePath: string
+): Promise<{ integratedLufs: number | null; truePeakDbtp: number | null }> {
+  try {
+    const { stderr } = await execFileAsync(
+      ffmpegBin,
+      ["-hide_banner", "-nostats", "-i", filePath, "-af", "ebur128=peak=true", "-f", "null", "-"],
+      { maxBuffer: 16 * 1024 * 1024 }
+    );
+    // Parse summary block at the end of ebur128 output
+    const summaryIdx = stderr.lastIndexOf("Summary:");
+    const tail = summaryIdx >= 0 ? stderr.slice(summaryIdx) : stderr;
+    const iMatch = tail.match(/\bI:\s*(-?\d+(?:\.\d+)?)\s*LUFS/i);
+    const tpMatch = tail.match(/Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS/i);
+    const integratedLufs = iMatch ? Math.round(parseFloat(iMatch[1]) * 100) / 100 : null;
+    const truePeakDbtp = tpMatch ? Math.round(parseFloat(tpMatch[1]) * 100) / 100 : null;
+    return {
+      integratedLufs:
+        integratedLufs !== null && Number.isFinite(integratedLufs) && integratedLufs > -70
+          ? integratedLufs
+          : null,
+      truePeakDbtp:
+        truePeakDbtp !== null && Number.isFinite(truePeakDbtp) ? truePeakDbtp : null,
+    };
+  } catch {
+    return { integratedLufs: null, truePeakDbtp: null };
+  }
+}
+
+async function measurePcmIntervalsEbur128(
+  ffmpegBin: string,
+  pcmStereo48k: Buffer,
+  intervals: Array<{ startSec: number; endSec: number }>,
+  tmpWavPath: string
+): Promise<number | null> {
+  const totalFrames = Math.floor(pcmStereo48k.length / MUX_BYTES_PER_FRAME);
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for (const iv of intervals) {
+    const f0 = Math.max(0, Math.min(totalFrames, Math.floor(iv.startSec * MUX_SAMPLE_RATE)));
+    const f1 = Math.max(f0, Math.min(totalFrames, Math.floor(iv.endSec * MUX_SAMPLE_RATE)));
+    if (f1 - f0 < 480) continue; // skip <10ms slivers
+    const slice = pcmStereo48k.subarray(f0 * MUX_BYTES_PER_FRAME, f1 * MUX_BYTES_PER_FRAME);
+    chunks.push(slice);
+    totalBytes += slice.length;
+  }
+  // EBU R128 gated measurement requires at least ~0.45s of audio
+  if (totalBytes < Math.floor(0.45 * MUX_BYTES_PER_SEC)) {
+    return null;
+  }
+  const wavBuf = buildStereo48kWavBuffer(Buffer.concat(chunks));
+  await fs.promises.writeFile(tmpWavPath, wavBuf);
+  try {
+    const res = await measureAudioEbur128(ffmpegBin, tmpWavPath);
+    return res.integratedLufs;
+  } finally {
+    fs.promises.unlink(tmpWavPath).catch(() => {});
+  }
+}
+
+function mergeSpokenIntervalsForDucking(
+  spokenIntervals: Array<{ startSec: number; endSec: number }>,
+  mergeGapSec = 0.4
+): Array<{ startSec: number; endSec: number }> {
+  const sorted = [...spokenIntervals]
+    .filter((iv) => Number.isFinite(iv.startSec) && Number.isFinite(iv.endSec) && iv.endSec > iv.startSec)
+    .sort((a, b) => a.startSec - b.startSec);
+  const merged: Array<{ startSec: number; endSec: number }> = [];
+  for (const iv of sorted) {
+    if (merged.length === 0) {
+      merged.push({ startSec: Math.max(0, iv.startSec), endSec: iv.endSec });
+    } else {
+      const prev = merged[merged.length - 1];
+      if (iv.startSec - prev.endSec <= mergeGapSec) {
+        prev.endSec = Math.max(prev.endSec, iv.endSec);
+      } else {
+        merged.push({ startSec: Math.max(0, iv.startSec), endSec: iv.endSec });
+      }
+    }
+  }
+  return merged;
+}
+
+function computeNonSpeechIntervals(
+  totalDurationSec: number,
+  mergedSpeech: Array<{ startSec: number; endSec: number }>,
+  guardSec = 0.25
+): Array<{ startSec: number; endSec: number }> {
+  if (totalDurationSec <= 0) return [];
+  if (mergedSpeech.length === 0) return [{ startSec: 0, endSec: totalDurationSec }];
+  const out: Array<{ startSec: number; endSec: number }> = [];
+  let cursor = 0;
+  for (const sp of mergedSpeech) {
+    const gapEnd = Math.max(cursor, sp.startSec - guardSec);
+    if (gapEnd - cursor >= 0.2) {
+      out.push({ startSec: cursor, endSec: gapEnd });
+    }
+    cursor = Math.max(cursor, sp.endSec + guardSec);
+  }
+  if (totalDurationSec - cursor >= 0.2) {
+    out.push({ startSec: cursor, endSec: totalDurationSec });
+  }
+  return out;
+}
+
 /**
- * Muxes the time-aligned Uzbek WAV track onto an uploaded video file (up to 15 min) using /usr/bin/ffmpeg.
- * Supports 3 background modes:
- * - "smart_ducking": 15% original video volume during spoken turns, 100% volume during "Без слов" musical intervals
- * - "mute_speech_keep_music": 0% original video volume during spoken turns (no Russian speech bleed), 100% during "Без слов"
- * - "voice_only": 0% original video audio everywhere, 100% Uzbek dubbing track
+ * Applies constant base leveling (to -22 LUFS on non-speech) + smooth 200ms raised-cosine
+ * ducking transitions (-15 dB in smart_ducking, 0.0 in mute_speech_keep_music) directly on
+ * 48 kHz stereo Int16 PCM with zero clicks/jumps and no ffmpeg filter-graph length limits.
+ */
+function applySmoothDuckingEnvelope48kStereo(params: {
+  origPcm: Buffer;
+  mergedSpeech: Array<{ startSec: number; endSec: number }>;
+  baseGainLinear: number;
+  duckLinearMultiplier: number; // 10^(-15/20) for smart_ducking, 0.0 for mute_speech_keep_music
+  rampMs?: number;
+}): Buffer {
+  const { origPcm, mergedSpeech, baseGainLinear, duckLinearMultiplier, rampMs = DUCK_RAMP_MS } = params;
+  const totalFrames = Math.floor(origPcm.length / MUX_BYTES_PER_FRAME);
+  const out = Buffer.allocUnsafe(totalFrames * MUX_BYTES_PER_FRAME);
+  const rampFrames = Math.max(1, Math.round((rampMs / 1000) * MUX_SAMPLE_RATE));
+  const preLeadFrames = Math.round(rampFrames * 0.75); // start fading down 150ms before speech, finish 50ms in
+  const postLeadFrames = Math.round(rampFrames * 0.25); // start fading up 50ms before end, finish 150ms after
+
+  // Convert merged intervals into frame windows with fade-in/fade-out edges
+  const windows = mergedSpeech.map((iv) => {
+    const sFrame = Math.max(0, Math.round(iv.startSec * MUX_SAMPLE_RATE));
+    const eFrame = Math.min(totalFrames, Math.round(iv.endSec * MUX_SAMPLE_RATE));
+    const downStart = Math.max(0, sFrame - preLeadFrames);
+    const downEnd = Math.min(totalFrames, downStart + rampFrames);
+    const upStart = Math.max(downEnd, eFrame - postLeadFrames);
+    const upEnd = Math.min(totalFrames, upStart + rampFrames);
+    return { downStart, downEnd, upStart, upEnd };
+  });
+
+  // Pre-build a fast duckDepth Float32Array (0 = full non-speech, 1 = full duck under speech)
+  const duckDepth = new Float32Array(totalFrames);
+  for (const w of windows) {
+    // Fade down (0 -> 1) via raised cosine
+    const dLen = Math.max(1, w.downEnd - w.downStart);
+    for (let f = w.downStart; f < w.downEnd; f++) {
+      const u = (f - w.downStart) / dLen;
+      const depth = 0.5 * (1 - Math.cos(Math.PI * u));
+      if (depth > duckDepth[f]) duckDepth[f] = depth;
+    }
+    // Hold full duck
+    for (let f = w.downEnd; f < w.upStart; f++) {
+      duckDepth[f] = 1.0;
+    }
+    // Fade up (1 -> 0) via raised cosine
+    const uLen = Math.max(1, w.upEnd - w.upStart);
+    for (let f = w.upStart; f < w.upEnd; f++) {
+      const u = (f - w.upStart) / uLen;
+      const depth = 0.5 * (1 + Math.cos(Math.PI * u));
+      if (depth > duckDepth[f]) duckDepth[f] = depth;
+    }
+  }
+
+  const gainSpan = 1.0 - duckLinearMultiplier;
+  for (let f = 0; f < totalFrames; f++) {
+    const envMult = 1.0 - duckDepth[f] * gainSpan;
+    const totalGain = baseGainLinear * envMult;
+    const byteOff = f * MUX_BYTES_PER_FRAME;
+    const l = Math.round(origPcm.readInt16LE(byteOff) * totalGain);
+    const r = Math.round(origPcm.readInt16LE(byteOff + 2) * totalGain);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, l)), byteOff);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, r)), byteOff + 2);
+  }
+
+  return out;
+}
+
+interface LoudnormPass1Stats {
+  input_i: string;
+  input_tp: string;
+  input_lra: string;
+  input_thresh: string;
+  target_offset: string;
+}
+
+async function runLoudnormPass1(
+  ffmpegBin: string,
+  inputWavPath: string,
+  targetI = -14,
+  targetTp = -1.8,
+  targetLra = 11
+): Promise<LoudnormPass1Stats | null> {
+  try {
+    const { stderr } = await execFileAsync(
+      ffmpegBin,
+      [
+        "-hide_banner",
+        "-nostats",
+        "-y",
+        "-i",
+        inputWavPath,
+        "-af",
+        `loudnorm=I=${targetI}:TP=${targetTp}:LRA=${targetLra}:print_format=json`,
+        "-f",
+        "null",
+        "-",
+      ],
+      { maxBuffer: 16 * 1024 * 1024 }
+    );
+    const jsonMatch = stderr.match(/\{[\s\S]*?"input_i"[\s\S]*?\}/);
+    if (!jsonMatch) return null;
+    const parsed = JSON.parse(jsonMatch[0]);
+    if (
+      typeof parsed?.input_i === "string" &&
+      typeof parsed?.input_tp === "string" &&
+      typeof parsed?.input_lra === "string" &&
+      typeof parsed?.input_thresh === "string" &&
+      typeof parsed?.target_offset === "string" &&
+      parsed.input_i !== "-inf"
+    ) {
+      return parsed as LoudnormPass1Stats;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Muxes the time-aligned Uzbek WAV track onto an uploaded video file via ffmpeg with
+ * broadcast loudness normalization:
+ * 1. Measures Uzbek voice integrated LUFS (ebur128).
+ * 2. Measures original video audio LUFS on non-speech intervals -> levels non-speech to -22.0 LUFS.
+ * 3. Smoothly ducks original audio under speech with 200ms raised-cosine ramps:
+ *    - "smart_ducking": -15 dB under speech (~-37 LUFS), -22 LUFS on music/pauses
+ *    - "mute_speech_keep_music": 0% under speech, -22 LUFS on music/pauses
+ *    - "voice_only": 0% original audio everywhere
+ * 4. Finishes the final mix with TWO-PASS ffmpeg loudnorm targeting -14 LUFS and True Peak <= -1.5 dBTP.
  */
 export async function muxDubbedAudioWithVideoFile({
   videoFilePath,
@@ -1930,126 +2331,240 @@ export async function muxDubbedAudioWithVideoFile({
   dubbedWavBuffer: Buffer;
   spokenIntervals: Array<{ startSec: number; endSec: number }>;
   backgroundMode: "smart_ducking" | "mute_speech_keep_music" | "voice_only";
-}): Promise<string> {
+}): Promise<MuxDubbedVideoResult> {
   const ffmpegBin = resolveFfmpegPath();
   if (!ffmpegBin) {
     throw new Error("ffmpeg не найден на сервере для сборки видео.");
   }
 
   const jobId = `dubmux_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const wavPath = path.join("/tmp", `${jobId}_dub.wav`);
+  const tmpDir = path.join("/tmp", `${jobId}_work`);
+  await fs.promises.mkdir(tmpDir, { recursive: true });
+  const wavPath = path.join(tmpDir, "dub_in.wav");
+  const origRawPcmPath = path.join(tmpDir, "orig_48k.pcm");
+  const origProcWavPath = path.join(tmpDir, "orig_proc.wav");
+  const mixedWavPath = path.join(tmpDir, "mixed_48k.wav");
   const outMp4Path = path.join("/tmp", `${jobId}_dubbed.mp4`);
 
   await fs.promises.writeFile(wavPath, dubbedWavBuffer);
 
-  // 4x oversampled True Peak limiter (0.81 ≈ -1.83 dB ceiling -> guarantees ffmpeg TP <= -1.5 dBTP after AAC)
-  const TRUE_PEAK_LIMITER_CHAIN =
-    "aresample=96000,alimiter=limit=0.81:attack=2:release=40:level=disabled,aresample=48000";
-
   try {
-    if (backgroundMode === "voice_only" || spokenIntervals.length === 0) {
-      await execFileAsync(ffmpegBin, [
-        "-y",
-        "-i",
-        videoFilePath,
-        "-i",
-        wavPath,
-        "-c:v",
-        "copy",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-af",
-        `apad,${TRUE_PEAK_LIMITER_CHAIN}`,
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-shortest",
-        outMp4Path,
-      ]);
-      return outMp4Path;
-    }
+    // Step 1: Measure Uzbek dubbing voice track integrated LUFS
+    const voiceMeasure = await measureAudioEbur128(ffmpegBin, wavPath);
+    const voiceLufs = voiceMeasure.integratedLufs;
 
-    // Build ffmpeg volume enable expression for spoken intervals
-    // Merge nearby spoken intervals separated by <0.6s so volume doesn't pump between rapid back-and-forth turns
-    const sorted = [...spokenIntervals]
-      .filter((iv) => iv.endSec > iv.startSec)
-      .sort((a, b) => a.startSec - b.startSec);
-
-    const merged: Array<{ startSec: number; endSec: number }> = [];
-    for (const iv of sorted) {
-      if (merged.length === 0) {
-        merged.push({ ...iv });
-      } else {
-        const prev = merged[merged.length - 1];
-        if (iv.startSec - prev.endSec <= 0.6) {
-          prev.endSec = Math.max(prev.endSec, iv.endSec);
-        } else {
-          merged.push({ ...iv });
-        }
+    // Extract original video audio to 48 kHz stereo s16le PCM (detects missing audio stream cleanly)
+    let hasOrigAudio = false;
+    let origRawPcm: Buffer = Buffer.alloc(0);
+    if (backgroundMode !== "voice_only") {
+      try {
+        await execFileAsync(
+          ffmpegBin,
+          [
+            "-y",
+            "-i",
+            videoFilePath,
+            "-vn",
+            "-ac",
+            String(MUX_CHANNELS),
+            "-ar",
+            String(MUX_SAMPLE_RATE),
+            "-f",
+            "s16le",
+            origRawPcmPath,
+          ],
+          { maxBuffer: 16 * 1024 * 1024 }
+        );
+        origRawPcm = await fs.promises.readFile(origRawPcmPath);
+        hasOrigAudio = origRawPcm.length >= MUX_BYTES_PER_FRAME * 100;
+      } catch {
+        hasOrigAudio = false;
       }
     }
 
-    const duckGain = backgroundMode === "mute_speech_keep_music" ? "0.0" : "0.15";
-    const betweenClauses = merged
-      .slice(0, 80) // keep expression compact for ffmpeg filter parser
-      .map((iv) => `between(t,${Math.max(0, iv.startSec - 0.1).toFixed(2)},${(iv.endSec + 0.15).toFixed(2)})`)
-      .join("+");
+    let origRawNoSpeechLufs: number | null = null;
+    let origNoSpeechLufs: number | null = null;
+    let origUnderSpeechLufs: number | null = null;
 
-    // Keep original video audio/music to the full end of the video (`duration=first`),
-    // avoid overboosting voice (`volume=1.0`), and enforce oversampled True Peak <= -1.5 dBTP after amix.
-    const filterComplex = `[0:a]volume=${duckGain}:enable='${betweenClauses}'[orig_ducked];[1:a]volume=1.0,apad[dub_voice];[orig_ducked][dub_voice]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,${TRUE_PEAK_LIMITER_CHAIN}[aout]`;
+    if (!hasOrigAudio || backgroundMode === "voice_only") {
+      // Voice-only (or silent source video): prepare 48 kHz stereo mixedWav from dubbed voice padded to video
+      await execFileAsync(
+        ffmpegBin,
+        [
+          "-y",
+          "-i",
+          videoFilePath,
+          "-i",
+          wavPath,
+          "-map",
+          "1:a:0",
+          "-af",
+          `apad,aresample=${MUX_SAMPLE_RATE}`,
+          "-ac",
+          String(MUX_CHANNELS),
+          "-ar",
+          String(MUX_SAMPLE_RATE),
+          "-c:a",
+          "pcm_s16le",
+          "-shortest",
+          mixedWavPath,
+        ],
+        { maxBuffer: 16 * 1024 * 1024 }
+      );
+    } else {
+      const origDurSec = origRawPcm.length / MUX_BYTES_PER_SEC;
+      const mergedSpeech = mergeSpokenIntervalsForDucking(spokenIntervals, 0.4);
+      const nonSpeechIntervals = computeNonSpeechIntervals(origDurSec, mergedSpeech, 0.25);
 
-    try {
-      await execFileAsync(ffmpegBin, [
+      // Step 2: Measure original video audio LUFS on NON-SPEECH sections (fallback to full track if <0.45s non-speech)
+      origRawNoSpeechLufs = await measurePcmIntervalsEbur128(
+        ffmpegBin,
+        origRawPcm,
+        nonSpeechIntervals,
+        path.join(tmpDir, "orig_raw_nospeech.wav")
+      );
+      if (origRawNoSpeechLufs === null) {
+        origRawNoSpeechLufs = await measurePcmIntervalsEbur128(
+          ffmpegBin,
+          origRawPcm,
+          [{ startSec: 0, endSec: origDurSec }],
+          path.join(tmpDir, "orig_raw_full.wav")
+        );
+      }
+
+      // Compute exact linear gain to bring non-speech original audio to -22.0 LUFS
+      const rawGainDb =
+        origRawNoSpeechLufs !== null
+          ? Math.max(-36, Math.min(18, TARGET_ORIG_NOSPEECH_LUFS - origRawNoSpeechLufs))
+          : 0;
+      const baseGainLinear = Math.pow(10, rawGainDb / 20);
+
+      // Step 3: Apply -22 LUFS leveling + smooth 200ms ducking envelope (-15 dB or 0%)
+      const duckMult =
+        backgroundMode === "mute_speech_keep_music"
+          ? 0.0
+          : Math.pow(10, DUCK_UNDER_SPEECH_DB / 20); // ~0.177828 (-15 dB)
+
+      const origProcessedPcm = applySmoothDuckingEnvelope48kStereo({
+        origPcm: origRawPcm,
+        mergedSpeech,
+        baseGainLinear,
+        duckLinearMultiplier: duckMult,
+        rampMs: DUCK_RAMP_MS,
+      });
+
+      // Measure resulting leveled non-speech and under-speech LUFS for metrics report
+      origNoSpeechLufs = await measurePcmIntervalsEbur128(
+        ffmpegBin,
+        origProcessedPcm,
+        nonSpeechIntervals,
+        path.join(tmpDir, "orig_proc_nospeech.wav")
+      );
+
+      if (backgroundMode === "smart_ducking" && mergedSpeech.length > 0) {
+        const steadySpeechIntervals = mergedSpeech.map((iv) =>
+          iv.endSec - iv.startSec > 0.6
+            ? { startSec: iv.startSec + 0.15, endSec: iv.endSec - 0.15 }
+            : iv
+        );
+        origUnderSpeechLufs = await measurePcmIntervalsEbur128(
+          ffmpegBin,
+          origProcessedPcm,
+          steadySpeechIntervals,
+          path.join(tmpDir, "orig_proc_speech.wav")
+        );
+      } else {
+        origUnderSpeechLufs = null;
+      }
+
+      await fs.promises.writeFile(origProcWavPath, buildStereo48kWavBuffer(origProcessedPcm));
+
+      // Mix leveled+ducked original audio with dubbed Uzbek voice (preserve full video audio duration via duration=first)
+      await execFileAsync(
+        ffmpegBin,
+        [
+          "-y",
+          "-i",
+          origProcWavPath,
+          "-i",
+          wavPath,
+          "-filter_complex",
+          `[0:a]aresample=${MUX_SAMPLE_RATE},aformat=channel_layouts=stereo[orig_s];[1:a]aresample=${MUX_SAMPLE_RATE},aformat=channel_layouts=stereo,apad[dub_s];[orig_s][dub_s]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mix]`,
+          "-map",
+          "[mix]",
+          "-c:a",
+          "pcm_s16le",
+          "-ar",
+          String(MUX_SAMPLE_RATE),
+          "-ac",
+          String(MUX_CHANNELS),
+          mixedWavPath,
+        ],
+        { maxBuffer: 16 * 1024 * 1024 }
+      );
+    }
+
+    // Step 4: Two-pass ffmpeg loudnorm targeting I=-14 LUFS and TP=-1.8 dBTP
+    // (TP=-1.8 before AAC guarantees final MP4 True Peak strictly <= -1.5 dBTP even after AAC encoding overshoot)
+    const TARGET_I = -14;
+    const TARGET_TP_PRE_AAC = -1.8;
+    const TARGET_LRA = 11;
+
+    const pass1 = await runLoudnormPass1(
+      ffmpegBin,
+      mixedWavPath,
+      TARGET_I,
+      TARGET_TP_PRE_AAC,
+      TARGET_LRA
+    );
+
+    const loudnormPass2Filter = pass1
+      ? `loudnorm=I=${TARGET_I}:TP=${TARGET_TP_PRE_AAC}:LRA=${TARGET_LRA}:measured_I=${pass1.input_i}:measured_TP=${pass1.input_tp}:measured_LRA=${pass1.input_lra}:measured_thresh=${pass1.input_thresh}:offset=${pass1.target_offset}:linear=true:print_format=summary,aresample=${MUX_SAMPLE_RATE}`
+      : `loudnorm=I=${TARGET_I}:TP=${TARGET_TP_PRE_AAC}:LRA=${TARGET_LRA}:print_format=summary,aresample=${MUX_SAMPLE_RATE}`;
+
+    await execFileAsync(
+      ffmpegBin,
+      [
         "-y",
         "-i",
         videoFilePath,
         "-i",
-        wavPath,
-        "-filter_complex",
-        filterComplex,
-        "-map",
-        "0:v:0",
-        "-map",
-        "[aout]",
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        outMp4Path,
-      ]);
-    } catch {
-      // Fallback if source video has no audio stream at all
-      await execFileAsync(ffmpegBin, [
-        "-y",
-        "-i",
-        videoFilePath,
-        "-i",
-        wavPath,
-        "-c:v",
-        "copy",
+        mixedWavPath,
         "-map",
         "0:v:0",
         "-map",
         "1:a:0",
+        "-c:v",
+        "copy",
         "-af",
-        `apad,${TRUE_PEAK_LIMITER_CHAIN}`,
+        loudnormPass2Filter,
         "-c:a",
         "aac",
         "-b:a",
         "192k",
         "-shortest",
         outMp4Path,
-      ]);
-    }
+      ],
+      { maxBuffer: 16 * 1024 * 1024 }
+    );
 
-    return outMp4Path;
+    // Step 5: Measure actual final MP4 audio (ebur128=peak=true)
+    const finalMeasure = await measureAudioEbur128(ffmpegBin, outMp4Path);
+
+    return {
+      outMp4Path,
+      loudnessReport: {
+        voiceLufs,
+        origRawNoSpeechLufs,
+        origNoSpeechLufs,
+        origUnderSpeechLufs,
+        finalLufs: finalMeasure.integratedLufs,
+        finalTruePeakDbtp: finalMeasure.truePeakDbtp,
+        duckTransitionMs: DUCK_RAMP_MS,
+        backgroundMode,
+      },
+    };
   } finally {
-    fs.promises.unlink(wavPath).catch(() => {});
+    fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 }
