@@ -90,6 +90,9 @@ import {
   applyVoiceLockToggleToSpeakersAndTurns,
   resolveVoicesForImportedScript,
   computeShortTurnInfo,
+  applyVideoMetadataDuration,
+  applyScriptImportDuration,
+  resolveMasterVideoDurationSec,
 } from '../utils/voiceLockClientHelpers';
 import {
   saveDialogueSubBlockBatch,
@@ -567,6 +570,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
   >([]);
   const [estimatedCostUsd, setEstimatedCostUsd] = useState<number>(0);
   const [totalVideoDurationSec, setTotalVideoDurationSec] = useState<number>(0);
+  const [uploadedVideoDurationSec, setUploadedVideoDurationSec] = useState<number>(0);
+  const uploadedVideoDurationSecRef = useRef<number>(0);
   const [srtSubtitles, setSrtSubtitles] = useState<string>('');
   const [resynthesizingTurnId, setResynthesizingTurnId] = useState<string | null>(null);
   const [fastPacingTurnId, setFastPacingTurnId] = useState<string | null>(null);
@@ -582,6 +587,35 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
   const [uploadedVideoFileName, setUploadedVideoFileName] = useState<string | null>(null);
   const [uploadedVideoSizeMb, setUploadedVideoSizeMb] = useState<number | null>(null);
   const [uploadedVideoPreviewUrl, setUploadedVideoPreviewUrl] = useState<string | null>(null);
+
+  const applyLoadedVideoMetadataDuration = (durSec: number) => {
+    const next = applyVideoMetadataDuration(
+      {
+        uploadedVideoDurationSec: uploadedVideoDurationSecRef.current,
+        totalVideoDurationSec,
+      },
+      durSec
+    );
+    if (next.uploadedVideoDurationSec > 0) {
+      uploadedVideoDurationSecRef.current = next.uploadedVideoDurationSec;
+      setUploadedVideoDurationSec(next.uploadedVideoDurationSec);
+      setTotalVideoDurationSec(next.totalVideoDurationSec);
+    }
+  };
+
+  const getAuthoritativeMasterDurationSec = (
+    overrideTurns?: Array<{ endSec?: number; endTime?: number }>,
+    fallbackDurationSec?: number
+  ): number => {
+    const liveDur = dubVideoRef.current?.duration;
+    return resolveMasterVideoDurationSec({
+      uploadedVideoDurationSec: uploadedVideoDurationSecRef.current,
+      liveVideoElementDurationSec: Number.isFinite(liveDur) && (liveDur || 0) > 0 ? liveDur : 0,
+      totalVideoDurationSec: Math.max(Number(totalVideoDurationSec) || 0, Number(fallbackDurationSec) || 0),
+      turns: overrideTurns || turns,
+      noSpeechIntervals,
+    });
+  };
   const [isUploadingVideo, setIsUploadingVideo] = useState<boolean>(false);
   // Point 1: Video analysis is enabled by default (true)
   const [autoExtractFromVideo, setAutoExtractFromVideo] = useState<boolean>(true);
@@ -919,6 +953,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       setUploadedVideoFileName(null);
       setUploadedVideoSizeMb(null);
       setUploadedVideoPreviewUrl(null);
+      uploadedVideoDurationSecRef.current = 0;
+      setUploadedVideoDurationSec(0);
       setMuxedVideoDownloadUrl(null);
 
       if (!user?.uid) {
@@ -1495,11 +1531,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         return;
       }
 
-      const effectiveVideoDurationSec = Math.max(
-        Number(totalVideoDurationSec) || 0,
-        ...turns.map((t: any) => Number(t.endSec) || 0),
-        ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
-      );
+      const effectiveVideoDurationSec = getAuthoritativeMasterDurationSec(readyTurns);
       const effectiveMode =
         studioSourceMode === 'verbatim' || turns.some((t) => typeof t.startSec === 'number')
           ? 'time_aligned'
@@ -2060,9 +2092,22 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
     setTurns(resolvedImport.turns);
     setNoSpeechIntervals(result.noSpeechIntervals);
-    setTotalVideoDurationSec((prev) =>
-      uploadedVideoFileId ? Math.max(prev, result.totalDurationSec) : result.totalDurationSec
+    const liveVideoMetaDur =
+      dubVideoRef.current && Number.isFinite(dubVideoRef.current.duration) && dubVideoRef.current.duration > 0
+        ? dubVideoRef.current.duration
+        : 0;
+    const nextDurationState = applyScriptImportDuration(
+      {
+        uploadedVideoDurationSec: Math.max(uploadedVideoDurationSecRef.current, liveVideoMetaDur),
+        totalVideoDurationSec,
+      },
+      result.totalDurationSec
     );
+    if (nextDurationState.uploadedVideoDurationSec > 0) {
+      uploadedVideoDurationSecRef.current = nextDurationState.uploadedVideoDurationSec;
+      setUploadedVideoDurationSec(nextDurationState.uploadedVideoDurationSec);
+    }
+    setTotalVideoDurationSec(nextDurationState.totalVideoDurationSec);
     setMasterAudioMode('time_aligned');
     setExtraSpeakers([]);
     setMasterAudioBase64(null);
@@ -2311,22 +2356,22 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         const blobUrl = URL.createObjectURL(file);
         const timer = window.setTimeout(() => {
           URL.revokeObjectURL(blobUrl);
-          resolve(60);
-        }, 4000);
+          resolve(0);
+        }, 10000);
         tempVideo.onloadedmetadata = () => {
           window.clearTimeout(timer);
           const dur = Number(tempVideo.duration);
           URL.revokeObjectURL(blobUrl);
-          resolve(Number.isFinite(dur) && dur > 0 ? Math.round(dur * 10) / 10 : 60);
+          resolve(Number.isFinite(dur) && dur > 0 ? Math.round(dur * 100) / 100 : 0);
         };
         tempVideo.onerror = () => {
           window.clearTimeout(timer);
           URL.revokeObjectURL(blobUrl);
-          resolve(60);
+          resolve(0);
         };
         tempVideo.src = blobUrl;
       } catch {
-        resolve(60);
+        resolve(0);
       }
     });
   };
@@ -2404,12 +2449,17 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     );
 
     try {
+      uploadedVideoDurationSecRef.current = 0;
+      setUploadedVideoDurationSec(0);
       const localDurationSec = await readLocalVideoDurationSec(file);
+      if (localDurationSec > 0) {
+        applyLoadedVideoMetadataDuration(localDurationSec);
+      }
       const formData = new FormData();
       formData.append('video', file);
       formData.append('generateStoryboardViaGemini', shouldRunAnalysis ? 'true' : 'false');
       formData.append('storyboardIsEmpty', shouldRunAnalysis && isStoryboardFieldEmpty ? 'true' : 'false');
-      formData.append('videoDurationSec', String(localDurationSec));
+      formData.append('videoDurationSec', String(localDurationSec > 0 ? localDurationSec : 60));
       formData.append('userClonedVoiceId', userClonedVoiceId || 'voice_17raj9ewke3g');
 
       const res = await authFetch('/api/podcast/upload-dubbing-video', {
@@ -2426,13 +2476,14 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       const resolvedFileId = data.fileId || data.videoSessionId;
       setUploadedVideoFileId(resolvedFileId);
 
-      // Always record the real uploaded video duration (even when skipping Gemini analysis on imported scripts)
-      const realUploadedDurationSec = Math.max(
-        Number(data.videoDurationSec || 0),
-        Number(localDurationSec || 0)
-      );
+      // Always record the real uploaded video metadata duration (prefer ffprobe, fallback to local browser metadata)
+      const serverDurationSec = Number(data.videoDurationSec || 0);
+      const realUploadedDurationSec =
+        Number.isFinite(serverDurationSec) && serverDurationSec > 0
+          ? serverDurationSec
+          : localDurationSec;
       if (realUploadedDurationSec > 0) {
-        setTotalVideoDurationSec((prev) => Math.max(prev, realUploadedDurationSec));
+        applyLoadedVideoMetadataDuration(realUploadedDurationSec);
       }
 
       // If no background job was requested (only possible when storyboardTextRu was already filled and user unchecked box)
@@ -2687,11 +2738,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     try {
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
-      const effectiveVideoDurationSec = Math.max(
-        Number(totalVideoDurationSec) || 0,
-        ...turns.map((t: any) => Number(t.endSec) || 0),
-        ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
-      );
+      const effectiveVideoDurationSec = getAuthoritativeMasterDurationSec();
 
       const validation = validateReadyMasterWav(
         bytes,
@@ -2891,11 +2938,11 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       mergedTurns = downloadedTurns;
     }
 
-    // Stitch master WAV locally in browser with exact video duration (0 MB server master payload!)
+    // Stitch master WAV locally in browser with exact loaded video metadata duration (0 MB server master payload!)
     const stitchable = mergedTurns.filter((t) => Boolean(t.audioBase64));
-    const stitchVideoDuration = Math.max(
-      effectiveVideoDurationSec,
-      Number(finalStatus.totalVideoDurationSec) || 0
+    const stitchVideoDuration = getAuthoritativeMasterDurationSec(
+      mergedTurns,
+      Math.max(effectiveVideoDurationSec, Number(finalStatus.totalVideoDurationSec) || 0)
     );
 
     if (stitchable.length > 0) {
@@ -2974,11 +3021,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     const resumeAsync = async () => {
       setIsSynthesizing(true);
       try {
-        const effDur = Math.max(
-          Number(totalVideoDurationSec) || 0,
-          ...turns.map((t: any) => Number(t.endSec) || 0),
-          ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
-        );
+        const effDur = getAuthoritativeMasterDurationSec();
         const { finalStatus, downloadedTurns, tracks } = await pollAndDownloadVoiceLockJob(
           jobIdToResume,
           {
@@ -3011,6 +3054,38 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     void resumeAsync();
   }, [activeVoiceLockJobId, user?.uid]);
 
+  // Part 3: If video metadata duration loads/changes AFTER synthesis already completed (e.g. script imported & synthesized first,
+  // then 523s video uploaded), automatically re-stitch browser master WAV so master length ALWAYS matches the loaded video.
+  useEffect(() => {
+    if (uploadedVideoDurationSec <= 0) return;
+    if (isSynthesizing || regeneratingSpeakerId || loadedReadyWavName) return;
+    const stitchable = synthesizedTurns.filter(
+      (t) => typeof t.audioBase64 === 'string' && t.audioBase64.length > 0
+    );
+    if (stitchable.length === 0) return;
+    if (Math.abs((totalDuration || 0) - uploadedVideoDurationSec) <= 0.25) return;
+
+    const effectiveMode: 'time_aligned' | 'continuous' =
+      studioSourceMode === 'verbatim' || synthesizedTurns.some((t) => typeof t.startSec === 'number')
+        ? 'time_aligned'
+        : masterAudioMode;
+    if (effectiveMode !== 'time_aligned') return;
+
+    try {
+      const stitchData = stitchDialogueTurnsClient({
+        turns: synthesizedTurns,
+        masterAudioMode: 'time_aligned',
+        totalVideoDurationSec: uploadedVideoDurationSec,
+      });
+      setMasterAudioBase64(stitchData.masterAudioBase64);
+      setTotalDuration(stitchData.totalDurationSeconds || uploadedVideoDurationSec);
+      setSynthesizedTurns(stitchData.turns);
+      if (stitchData.srtSubtitles) setSrtSubtitles(stitchData.srtSubtitles);
+    } catch (err) {
+      console.warn('[DialogueStudio] Auto-restitch on video duration update failed:', err);
+    }
+  }, [uploadedVideoDurationSec]);
+
   // Voice Lock: Regenerate the ENTIRE speaker track (1 continuous TTS call via background job) & re-stitch locally
   const handleRegenerateVoiceLockSpeaker = async (targetSpeakerId: string) => {
     if (
@@ -3030,11 +3105,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     );
 
     try {
-      const effectiveVideoDurationSec = Math.max(
-        Number(totalVideoDurationSec) || 0,
-        ...turns.map((t: any) => Number(t.endSec) || 0),
-        ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
-      );
+      const effectiveVideoDurationSec = getAuthoritativeMasterDurationSec();
       const effectiveMode: 'time_aligned' | 'continuous' =
         studioSourceMode === 'verbatim' || turns.some((t) => typeof t.startSec === 'number')
           ? 'time_aligned'
@@ -3268,11 +3339,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
           return updated ? { ...t, ...updated, text: t.text } : t;
         });
 
-        const effectiveVideoDurationSec = Math.max(
-          Number(totalVideoDurationSec) || 0,
-          ...turns.map((t: any) => Number(t.endSec) || 0),
-          ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
-        );
+        const effectiveVideoDurationSec = getAuthoritativeMasterDurationSec(mergedTurns);
         const effectiveMode =
           studioSourceMode === 'verbatim' || turns.some((t) => typeof t.startSec === 'number')
             ? 'time_aligned'
@@ -3437,11 +3504,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         timbre: speaker2Timbre || speaker2Profile?.timbre,
       };
 
-      const effectiveVideoDurationSec = Math.max(
-        Number(totalVideoDurationSec) || 0,
-        ...turns.map((t: any) => Number(t.endSec) || 0),
-        ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
-      );
+      const effectiveVideoDurationSec = getAuthoritativeMasterDurationSec();
       const effectiveMode =
         studioSourceMode === 'verbatim' || turns.some((t) => typeof t.startSec === 'number')
           ? 'time_aligned'
@@ -3582,11 +3645,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
     setResynthesizingSubBlockIndex(targetSub.globalSubBlockIndex);
     try {
-      const effectiveVideoDurationSec = Math.max(
-        Number(totalVideoDurationSec) || 0,
-        ...turns.map((t: any) => Number(t.endSec) || 0),
-        ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
-      );
+      const effectiveVideoDurationSec = getAuthoritativeMasterDurationSec();
       const effectiveMode =
         studioSourceMode === 'verbatim' || turns.some((t) => typeof t.startSec === 'number')
           ? 'time_aligned'
@@ -4278,11 +4337,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
               }
             : null
         );
-        const effectiveStopDurationSec = Math.max(
-          Number(totalVideoDurationSec) || 0,
-          ...turns.map((t: any) => Number(t.endSec) || 0),
-          ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
-        );
+        const effectiveStopDurationSec = getAuthoritativeMasterDurationSec();
         const effectiveStopMode =
           studioSourceMode === 'verbatim' || turns.some((t) => typeof t.startSec === 'number')
             ? 'time_aligned'
@@ -4347,11 +4402,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       setMasterAudioBase64(null);
     }
 
-    const effectiveVideoDurationSec = Math.max(
-      Number(totalVideoDurationSec) || 0,
-      ...turns.map((t: any) => Number(t.endSec) || 0),
-      ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
-    );
+    const effectiveVideoDurationSec = getAuthoritativeMasterDurationSec();
     const effectiveMode =
       studioSourceMode === 'verbatim' || turns.some((t) => typeof t.startSec === 'number')
         ? 'time_aligned'
@@ -6173,7 +6224,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                     onLoadedMetadata={(e) => {
                       const d = e.currentTarget.duration;
                       if (Number.isFinite(d) && d > 0) {
-                        setTotalVideoDurationSec((prev) => Math.max(prev, Math.round(d * 100) / 100));
+                        applyLoadedVideoMetadataDuration(d);
                       }
                     }}
                     className="w-full h-full object-contain"

@@ -1122,6 +1122,152 @@ export function parseAlignmentModelOutput(rawText: string): Map<number, ParsedAl
  * - начало реплики, идущей сразу после <laugh>, берётся по началу её первого слова из выравнивания;
  * - каждый клип проходит RMS-обрезку краевой тишины trimSilenceEdgesPcm (40 мс до речи, 80 мс после, fade-in 10 мс).
  */
+export interface LostAudioGapReport {
+  afterTurnIndex: number;
+  beforeTurnIndex: number;
+  afterTurnId?: string;
+  beforeTurnId?: string;
+  startSec: number;
+  endSec: number;
+  audioDurationSec: number;
+  messageRu: string;
+}
+
+function computeFrameRms16(pcm: Buffer, startSample: number, frameSamples: number): number {
+  const totalSamples = Math.floor(pcm.length / 2);
+  const s0 = Math.max(0, Math.min(totalSamples, startSample));
+  const s1 = Math.max(s0, Math.min(totalSamples, s0 + frameSamples));
+  const count = s1 - s0;
+  if (count <= 0) return 0;
+  let sumSq = 0;
+  for (let i = s0; i < s1; i++) {
+    const v = pcm.readInt16LE(i * 2) / 32768;
+    sumSq += v * v;
+  }
+  return Math.sqrt(sumSq / count);
+}
+
+/**
+ * Scans forward from `fromSample` up to `limitSample` in 10 ms RMS frames and finds
+ * the first silence run lasting at least `minSilenceMs` (default 150 ms).
+ * Returns the end sample (silence start + 60 ms decay pad, capped strictly at `limitSample`).
+ */
+export function findFirstRmsSilenceEndSample(
+  pcm: Buffer,
+  fromSample: number,
+  limitSample: number,
+  minSilenceMs: number = 150,
+  silenceRmsThreshold: number = 0.008
+): { endSample: number; foundSilence: boolean } {
+  const totalSamples = Math.floor(pcm.length / 2);
+  const start = Math.max(0, Math.min(totalSamples, fromSample));
+  const limit = Math.max(start, Math.min(totalSamples, limitSample));
+  const frameSamples = Math.round(0.01 * PCM_SAMPLE_RATE); // 10 ms = 240 samples
+  const neededSilentFrames = Math.max(1, Math.ceil(minSilenceMs / 10));
+  const tailPadSamples = Math.round(0.06 * PCM_SAMPLE_RATE);
+
+  let silentRunFrames = 0;
+  let silentRunStartSample = start;
+
+  for (let s = start; s + frameSamples <= limit; s += frameSamples) {
+    const rms = computeFrameRms16(pcm, s, frameSamples);
+    if (rms < silenceRmsThreshold) {
+      if (silentRunFrames === 0) {
+        silentRunStartSample = s;
+      }
+      silentRunFrames++;
+      if (silentRunFrames >= neededSilentFrames) {
+        return {
+          endSample: Math.min(limit, Math.max(start, silentRunStartSample + tailPadSamples)),
+          foundSilence: true,
+        };
+      }
+    } else {
+      silentRunFrames = 0;
+    }
+  }
+
+  return { endSample: limit, foundSilence: false };
+}
+
+/**
+ * Detects active non-silent audio left uncaptured between consecutive sliced turns of the same speaker.
+ * Reports gaps with >= minLostAudioSec (default 0.25 s) of active speech/sound.
+ */
+export function detectLostAudioBetweenBounds(
+  pcm: Buffer,
+  bounds: Array<{
+    index: number;
+    turnId?: string;
+    startSample: number;
+    endSample: number;
+    found: boolean;
+  }>,
+  options?: {
+    minLostAudioSec?: number;
+    speechRmsThreshold?: number;
+  }
+): LostAudioGapReport[] {
+  const minLostAudioSec = options?.minLostAudioSec ?? 0.25;
+  const speechRmsThreshold = options?.speechRmsThreshold ?? 0.016; // ~-36 dBFS
+  const frameSamples = Math.round(0.01 * PCM_SAMPLE_RATE); // 10 ms
+  const minIslandFrames = 10; // >= 100 ms contiguous sound island
+  const foundBounds = bounds.filter((b) => b.found && b.endSample > b.startSample);
+  const reports: LostAudioGapReport[] = [];
+
+  for (let k = 0; k + 1 < foundBounds.length; k++) {
+    const a = foundBounds[k];
+    const b = foundBounds[k + 1];
+    if (b.startSample <= a.endSample + frameSamples * minIslandFrames) continue;
+
+    let activeFrames = 0;
+    let runFrames = 0;
+    let firstActiveSample = -1;
+    let lastActiveSample = -1;
+
+    for (let s = a.endSample; s + frameSamples <= b.startSample; s += frameSamples) {
+      const rms = computeFrameRms16(pcm, s, frameSamples);
+      if (rms >= speechRmsThreshold) {
+        runFrames++;
+      } else {
+        if (runFrames >= minIslandFrames) {
+          activeFrames += runFrames;
+          const islandStart = s - runFrames * frameSamples;
+          if (firstActiveSample < 0) firstActiveSample = islandStart;
+          lastActiveSample = s;
+        }
+        runFrames = 0;
+      }
+    }
+    if (runFrames >= minIslandFrames) {
+      activeFrames += runFrames;
+      const islandStart = b.startSample - runFrames * frameSamples;
+      if (firstActiveSample < 0) firstActiveSample = islandStart;
+      lastActiveSample = b.startSample;
+    }
+
+    const audioDurationSec = Math.round(activeFrames * 0.01 * 100) / 100;
+    if (audioDurationSec >= minLostAudioSec) {
+      const labelA = a.turnId || `#${a.index + 1}`;
+      const labelB = b.turnId || `#${b.index + 1}`;
+      const startSec = Math.round(((firstActiveSample >= 0 ? firstActiveSample : a.endSample) / PCM_SAMPLE_RATE) * 100) / 100;
+      const endSec = Math.round(((lastActiveSample >= 0 ? lastActiveSample : b.startSample) / PCM_SAMPLE_RATE) * 100) / 100;
+      reports.push({
+        afterTurnIndex: a.index,
+        beforeTurnIndex: b.index,
+        afterTurnId: a.turnId,
+        beforeTurnId: b.turnId,
+        startSec,
+        endSec,
+        audioDurationSec,
+        messageRu: `потерянный звук ${audioDurationSec.toFixed(2)} с между ${labelA} и ${labelB}`,
+      });
+    }
+  }
+
+  return reports;
+}
+
 export function slicePcmByAlignmentSegments(
   pcm: Buffer,
   expectedTurns: AlignExpectedTurnInput[],
@@ -1132,11 +1278,16 @@ export function slicePcmByAlignmentSegments(
     snapToleranceSec?: number;
     firstSpeechSec?: number;
     lastSpeechSec?: number;
+    /** Voice Lock: extend each turn's end to the first RMS silence >= N ms (e.g. 150) before next turn start */
+    extendEndToSilenceMs?: number;
+    /** Optional per-turn display IDs (e.g. "R027") for lost-audio gap reports */
+    turnIds?: string[];
   }
 ): {
   clips: Array<SlicedTurnClip | null>;
   turnAlignments: TranscribeTurnAlignment[];
   missingIndices: number[];
+  lostAudioGaps: LostAudioGapReport[];
 } {
   const totalSamples = Math.floor(pcm.length / 2);
   const totalDurationSec = totalSamples / PCM_SAMPLE_RATE;
@@ -1357,6 +1508,50 @@ export function slicePcmByAlignmentSegments(
       }
     }
 
+    // Voice Lock defensive end-extension: extend endSample forward to the first RMS silence >= extendEndToSilenceMs
+    // before the start of the next found turn of the same speaker, NEVER past next turn start.
+    const extendSilenceMs = options?.extendEndToSilenceMs;
+    if (typeof extendSilenceMs === "number" && extendSilenceMs > 0) {
+      let nextFoundLimitSample = totalSamples;
+      for (let j = i + 1; j < expectedTurns.length; j++) {
+        const nxt = segMap.get(j);
+        if (nxt?.found && typeof nxt.startSec === "number" && nxt.startSec > safeStartSec) {
+          const rawNextStart = Math.min(totalSamples, Math.round(nxt.startSec * PCM_SAMPLE_RATE));
+          const candNextStart = findNearestSilenceCandidate(
+            silenceCandidates,
+            nxt.startSec,
+            snapToleranceSec,
+            Math.max(startSample, endSample - Math.round(0.05 * PCM_SAMPLE_RATE))
+          );
+          nextFoundLimitSample = candNextStart
+            ? Math.max(endSample, Math.min(rawNextStart, candNextStart.endSample))
+            : Math.max(endSample, rawNextStart);
+          break;
+        }
+      }
+
+      if (endSample < nextFoundLimitSample) {
+        const probeFrom = Math.max(startSample, endSample - Math.round(0.03 * PCM_SAMPLE_RATE));
+        const ext = findFirstRmsSilenceEndSample(
+          pcm,
+          probeFrom,
+          nextFoundLimitSample,
+          extendSilenceMs
+        );
+        if (ext.endSample > endSample) {
+          endSample = Math.min(nextFoundLimitSample, ext.endSample);
+          if (
+            ext.foundSilence &&
+            !boundarySnapped &&
+            boundaryIssue?.startsWith("no_silence_boundary_near_end")
+          ) {
+            boundarySnapped = true;
+            boundaryIssue = undefined;
+          }
+        }
+      }
+    }
+
     if (endSample <= startSample + Math.round(PCM_SAMPLE_RATE * 0.1)) {
       clips.push(null);
       missingIndices.push(i);
@@ -1399,7 +1594,18 @@ export function slicePcmByAlignmentSegments(
     prevEndSample = endSample;
   }
 
-  return { clips, turnAlignments, missingIndices };
+  const lostAudioGaps = detectLostAudioBetweenBounds(
+    pcm,
+    turnAlignments.map((a, idx) => ({
+      index: a.index,
+      turnId: options?.turnIds?.[idx],
+      startSample: Math.round(a.startSec * PCM_SAMPLE_RATE),
+      endSample: Math.round(a.endSec * PCM_SAMPLE_RATE),
+      found: a.found,
+    }))
+  );
+
+  return { clips, turnAlignments, missingIndices, lostAudioGaps };
 }
 
 /**

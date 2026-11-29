@@ -174,11 +174,25 @@ export interface BatchSynthesizedTurnResult {
   endedEarlierBySec?: number;
 }
 
+export interface ClipRetranscriptionVerdict {
+  turnIndex: number;
+  turnId?: string;
+  expectedText: string;
+  heardText: string;
+  wordMatchRatio: number;
+  lastTwoWordsOk: boolean;
+  complete: boolean;
+  syllablesPerSec: number;
+  turnRatio: number;
+  reasonRu?: string;
+}
+
 export interface SubBlockQaEvaluation {
   passed: boolean;
   reasons: string[];
   warnings?: string[];
   perClipReasons?: Record<number, string[]>;
+  perClipWarnings?: Record<number, string[]>;
   blockDurationRatio: number;
   transcriptWordRatio?: number;
   transcriptText?: string;
@@ -957,12 +971,147 @@ export function tokenizeForQa(text: string): string[] {
     .filter(Boolean);
 }
 
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const prev = new Array<number>(b.length + 1);
+  const curr = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= b.length; j++) prev[j] = curr[j];
+  }
+  return prev[b.length];
+}
+
+function qaTokensMatch(exp: string, act: string): boolean {
+  if (!exp || !act) return false;
+  if (exp === act) return true;
+  const eClean = exp.replace(/['-]/g, "");
+  const aClean = act.replace(/['-]/g, "");
+  if (eClean === aClean) return true;
+  if (eClean.length >= 4 && aClean.length >= 4 && levenshteinDistance(eClean, aClean) <= 1) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether a re-transcribed clipped segment contains the FULL expected text:
+ * - >= 75% of expected words matched
+ * - last 2 expected words (or last 1 if single-word turn) present at the end of heard text
+ */
+export function evaluateClipCompleteness(
+  expectedText: string,
+  heardText: string
+): {
+  wordMatchRatio: number;
+  lastTwoWordsOk: boolean;
+  complete: boolean;
+  expectedWords: string[];
+  heardWords: string[];
+} {
+  const expectedWords = tokenizeForQa(expectedText);
+  const heardWords = tokenizeForQa(heardText);
+  if (expectedWords.length === 0) {
+    return {
+      wordMatchRatio: 1,
+      lastTwoWordsOk: true,
+      complete: true,
+      expectedWords,
+      heardWords,
+    };
+  }
+  if (heardWords.length === 0) {
+    return {
+      wordMatchRatio: 0,
+      lastTwoWordsOk: false,
+      complete: false,
+      expectedWords,
+      heardWords,
+    };
+  }
+
+  // Multiset word match
+  const usedHeard = new Array<boolean>(heardWords.length).fill(false);
+  let matchedCount = 0;
+  for (const ew of expectedWords) {
+    let foundIdx = -1;
+    for (let j = 0; j < heardWords.length; j++) {
+      if (!usedHeard[j] && qaTokensMatch(ew, heardWords[j])) {
+        foundIdx = j;
+        break;
+      }
+    }
+    if (foundIdx >= 0) {
+      usedHeard[foundIdx] = true;
+      matchedCount++;
+    }
+  }
+  const wordMatchRatio = Math.round((matchedCount / expectedWords.length) * 1000) / 1000;
+
+  // Check last 2 expected words near the end of heardWords
+  let lastTwoWordsOk = false;
+  if (expectedWords.length === 1) {
+    lastTwoWordsOk = heardWords.some((hw) => qaTokensMatch(expectedWords[0], hw));
+  } else {
+    const expPenult = expectedWords[expectedWords.length - 2];
+    const expLast = expectedWords[expectedWords.length - 1];
+    const tailWindow = heardWords.slice(Math.max(0, heardWords.length - 4));
+    let penultIdx = -1;
+    for (let j = 0; j < tailWindow.length; j++) {
+      if (qaTokensMatch(expPenult, tailWindow[j])) {
+        penultIdx = j;
+        break;
+      }
+    }
+    if (penultIdx >= 0) {
+      for (let j = penultIdx + 1; j < tailWindow.length; j++) {
+        if (qaTokensMatch(expLast, tailWindow[j])) {
+          lastTwoWordsOk = true;
+          break;
+        }
+      }
+    }
+    // Also handle fused compound last two tokens (e.g. "bo'lmasa-chi" vs "bo'lmasa chi")
+    if (!lastTwoWordsOk && tailWindow.length >= 1) {
+      const joinedExpectedTail = `${expPenult}${expLast}`.replace(/['-]/g, "");
+      const lastHeardClean = tailWindow[tailWindow.length - 1].replace(/['-]/g, "");
+      const joinedLastTwoHeard =
+        tailWindow.length >= 2
+          ? `${tailWindow[tailWindow.length - 2]}${tailWindow[tailWindow.length - 1]}`.replace(/['-]/g, "")
+          : lastHeardClean;
+      if (
+        qaTokensMatch(joinedExpectedTail, lastHeardClean) ||
+        qaTokensMatch(joinedExpectedTail, joinedLastTwoHeard)
+      ) {
+        lastTwoWordsOk = true;
+      }
+    }
+  }
+
+  return {
+    wordMatchRatio,
+    lastTwoWordsOk,
+    complete: lastTwoWordsOk && wordMatchRatio >= 0.75,
+    expectedWords,
+    heardWords,
+  };
+}
+
 /**
  * Полная проверка подблока (нарезка + порепликовая верификация из одного запроса транскрипции):
  * 1. Граница реплики должна быть привязана к паузе-кандидату (>= 120 мс) в пределах ±0.6 с; нет — брак.
  * 2. Проверка длительности:
  *    - реплики до 4 слогов (<= 4): клип строго в [0.3, 1.6] с вместо отношения длительностей;
- *    - остальные реплики: клип / (syllables/4.8) в [0.6, 1.6];
+ *    - остальные реплики: клип / (syllables/4.8) в [0.6, 1.6] (в Voice Lock: < 0.65 или > 7.5 сл/с требуют
+ *      повторной расшифровки самого вырезанного клипа — обрезка -> qa="failed" «вероятно обрезано»,
+ *      полный текст -> warning «быстрая речь»; длинные > 1.6 в окне -> warning);
  *    - блок целиком: [0.7, 1.35].
  * 3. Проверка каждой реплики по SPOKEN_TEXT и VOICE:
  *    - совпадение слов SPOKEN_TEXT с ожидаемым текстом >= 75% (после унификации апострофов и normalizeUzbekSpeech);
@@ -986,19 +1135,35 @@ export function evaluateSubBlockQa(params: {
   transcriptText?: string;
   speakerMap?: Map<string, ResolvedBatchSpeaker>;
   voiceLockMode?: boolean;
+  /** Voice Lock Part 2: per-turn re-transcription results for short (<0.65 ratio) / fast (>7.5 syl/s) sliced clips */
+  clipRetranscriptionResults?: Map<number, ClipRetranscriptionVerdict>;
 }): SubBlockQaEvaluation {
-  const { expectedTurns, slicedClips, transcriptText, speakerMap, voiceLockMode = false } = params;
+  const {
+    expectedTurns,
+    slicedClips,
+    transcriptText,
+    speakerMap,
+    voiceLockMode = false,
+    clipRetranscriptionResults,
+  } = params;
   const reasons: string[] = [];
   const warnings: string[] = [];
   const badClipIndices: number[] = [];
   const badMethods: string[] = [];
   const perClipReasons: Record<number, string[]> = {};
+  const perClipWarnings: Record<number, string[]> = {};
 
   const recordClipFailure = (idx: number, reason: string) => {
     reasons.push(reason);
     if (!badClipIndices.includes(idx)) badClipIndices.push(idx);
     if (!perClipReasons[idx]) perClipReasons[idx] = [];
     if (!perClipReasons[idx].includes(reason)) perClipReasons[idx].push(reason);
+  };
+
+  const recordClipWarning = (idx: number, warning: string) => {
+    warnings.push(warning);
+    if (!perClipWarnings[idx]) perClipWarnings[idx] = [];
+    if (!perClipWarnings[idx].includes(warning)) perClipWarnings[idx].push(warning);
   };
 
   if (slicedClips.length !== expectedTurns.length) {
@@ -1008,6 +1173,7 @@ export function evaluateSubBlockQa(params: {
       reasons,
       warnings,
       perClipReasons,
+      perClipWarnings,
       blockDurationRatio: 0,
       badClipIndices,
       badMethods,
@@ -1190,16 +1356,49 @@ export function evaluateSubBlockQa(params: {
     const fitsAvailableTimeline =
       availableTimelineSec > 0 && actualTurnSec <= availableTimelineSec + 0.02;
 
+    const sylPerSec = actualTurnSec > 0 ? Math.round((syl / actualTurnSec) * 100) / 100 : 999;
+
     if (syl <= 4) {
       const shortMaxSec = voiceLockMode ? 1.6 + vocalBurstAllowanceSec : 1.6;
-      if (actualTurnSec < 0.3 || actualTurnSec > shortMaxSec) {
+      const isFastShortSuspect = voiceLockMode && sylPerSec > 7.5;
+      let treatedAsFastSpeechWarning = false;
+
+      if (isFastShortSuspect) {
+        const verdict = clipRetranscriptionResults?.get(i);
+        if (actualTurnSec < 0.25) {
+          recordClipFailure(
+            i,
+            `вероятно обрезано (turn ${i}: ${actualTurnSec.toFixed(2)}s, ${sylPerSec.toFixed(1)} сл/с)`
+          );
+        } else if (verdict) {
+          if (verdict.complete) {
+            recordClipWarning(
+              i,
+              `быстрая речь (turn ${i}: ${actualTurnSec.toFixed(2)}s, ${sylPerSec.toFixed(1)} сл/с, текст полный)`
+            );
+            treatedAsFastSpeechWarning = true;
+          } else {
+            recordClipFailure(
+              i,
+              verdict.reasonRu ||
+                `вероятно обрезано (turn ${i}: совпало ${Math.round(verdict.wordMatchRatio * 100)}% слов, последние 2 слова=${verdict.lastTwoWordsOk ? "да" : "нет"})`
+            );
+          }
+        } else {
+          recordClipFailure(
+            i,
+            `вероятно обрезано (turn ${i}: ${actualTurnSec.toFixed(2)}s, ${sylPerSec.toFixed(1)} сл/с > 7.5)`
+          );
+        }
+      } else if (actualTurnSec < 0.3 || actualTurnSec > shortMaxSec) {
         if (
           voiceLockMode &&
-          actualTurnSec >= 0.25 &&
+          actualTurnSec > shortMaxSec &&
           fitsAvailableTimeline &&
           noCoreClipError
         ) {
-          warnings.push(
+          recordClipWarning(
+            i,
             `short_turn_duration_warning (turn ${i}: ${actualTurnSec.toFixed(2)}s, avail ${availableTimelineSec.toFixed(2)}s, syl=${syl})`
           );
         } else {
@@ -1210,7 +1409,8 @@ export function evaluateSubBlockQa(params: {
         }
       }
       expectedBlockSec +=
-        actualTurnSec >= 0.3 && (actualTurnSec <= shortMaxSec || (voiceLockMode && fitsAvailableTimeline))
+        treatedAsFastSpeechWarning ||
+        (actualTurnSec >= 0.3 && (actualTurnSec <= shortMaxSec || (voiceLockMode && fitsAvailableTimeline)))
           ? actualTurnSec
           : expectedTurnSec;
       actualBlockSpeechSec += actualTurnSec;
@@ -1221,16 +1421,44 @@ export function evaluateSubBlockQa(params: {
       const burstRatio = actualTurnSec / expectedWithBurst;
       let treatedAsTimelineFitWarning = false;
 
-      if (turnRatio < 0.6 || turnRatio > 1.6) {
-        if (voiceLockMode) {
+      if (voiceLockMode) {
+        const isShortOrFastSuspect = turnRatio < 0.65 || sylPerSec > 7.5;
+        if (isShortOrFastSuspect) {
+          // Part 2: ratio < 0.65 (and > 7.5 syl/s) is NEVER downgraded to warning just because it fits the timeline.
+          // It MUST pass re-transcription on the sliced clip itself; missing last 2 words or <75% words -> qa="failed" «вероятно обрезано».
           if (actualTurnSec < 0.25) {
             recordClipFailure(
               i,
-              `clip_duration_too_short (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s)`
+              `вероятно обрезано (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)})`
             );
-          } else if (fitsAvailableTimeline && noCoreClipError) {
-            // Клип помещается до следующей реплики, текст и границы прошли QA -> warning, НЕ брак
-            warnings.push(
+          } else {
+            const verdict = clipRetranscriptionResults?.get(i);
+            if (verdict) {
+              if (verdict.complete) {
+                recordClipWarning(
+                  i,
+                  `быстрая речь (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)}, ${sylPerSec.toFixed(1)} сл/с, текст полный)`
+                );
+                treatedAsTimelineFitWarning = true;
+              } else {
+                recordClipFailure(
+                  i,
+                  verdict.reasonRu ||
+                    `вероятно обрезано (turn ${i}: совпало ${Math.round(verdict.wordMatchRatio * 100)}% слов, последние 2 слова=${verdict.lastTwoWordsOk ? "да" : "нет"}, ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s)`
+                );
+              }
+            } else {
+              recordClipFailure(
+                i,
+                `вероятно обрезано (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)}, ${sylPerSec.toFixed(1)} сл/с)`
+              );
+            }
+          }
+        } else if (turnRatio > 1.6) {
+          // Long clips (> 1.6) that fit before next turn remain a warning (unchanged behavior for emotional/laugh lines)
+          if (fitsAvailableTimeline && noCoreClipError) {
+            recordClipWarning(
+              i,
               `clip_duration_ratio_warning (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)}, avail=${availableTimelineSec.toFixed(2)}s)`
             );
             treatedAsTimelineFitWarning = true;
@@ -1241,7 +1469,8 @@ export function evaluateSubBlockQa(params: {
             noCoreClipError &&
             (availableTimelineSec <= 0 || fitsAvailableTimeline)
           ) {
-            warnings.push(
+            recordClipWarning(
+              i,
               `clip_duration_vocal_burst_warning (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp+burst ${expectedWithBurst.toFixed(2)}s, ratio=${turnRatio.toFixed(2)})`
             );
             treatedAsTimelineFitWarning = true;
@@ -1251,12 +1480,12 @@ export function evaluateSubBlockQa(params: {
               `clip_duration_ratio (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, avail=${availableTimelineSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)})`
             );
           }
-        } else {
-          recordClipFailure(
-            i,
-            `clip_duration_ratio (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)})`
-          );
         }
+      } else if (turnRatio < 0.6 || turnRatio > 1.6) {
+        recordClipFailure(
+          i,
+          `clip_duration_ratio (turn ${i}: ${actualTurnSec.toFixed(2)}s vs exp ${expectedTurnSec.toFixed(2)}s, ratio=${turnRatio.toFixed(2)})`
+        );
       }
 
       expectedBlockSec += treatedAsTimelineFitWarning ? actualTurnSec : expectedTurnSec;
@@ -1352,6 +1581,7 @@ export function evaluateSubBlockQa(params: {
     reasons,
     warnings,
     perClipReasons,
+    perClipWarnings,
     blockDurationRatio,
     transcriptWordRatio,
     transcriptText: effectiveTranscript,

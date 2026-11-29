@@ -51,6 +51,9 @@ import {
   applyVoiceLockToggleToSpeakersAndTurns,
   resolveVoicesForImportedScript,
   computeShortTurnInfo,
+  applyVideoMetadataDuration,
+  applyScriptImportDuration,
+  resolveMasterVideoDurationSec,
 } from "../src/utils/voiceLockClientHelpers.ts";
 import {
   isStoredVoiceId,
@@ -68,7 +71,10 @@ import {
   buildWav24k,
   extractRawPcm24k,
   trimSilenceEdgesPcm,
+  slicePcmByAlignmentSegments,
+  generateSyntheticTurnPcm,
   PCM_SAMPLE_RATE,
+  PCM_BYTES_PER_SEC,
 } from "../server/services/dubbing/batchAudioSlicer.ts";
 import {
   muxDubbedAudioWithVideoFile,
@@ -1245,7 +1251,7 @@ async function runTests() {
         );
 
         console.log(
-          `✅ [10/10] MP4 Mux Loudness Pipeline (smart_ducking): voice=${lr.voiceLufs} LUFS, origRawNoSpeech=${lr.origRawNoSpeechLufs} LUFS -> origNoSpeech=${lr.origNoSpeechLufs} LUFS, origUnderSpeech=${lr.origUnderSpeechLufs} LUFS, final=${lr.finalLufs} LUFS, TruePeak=${lr.finalTruePeakDbtp} dBTP, ramp=${lr.duckTransitionMs}ms`
+          `✅ [10/12] MP4 Mux Loudness Pipeline (smart_ducking): voice=${lr.voiceLufs} LUFS, origRawNoSpeech=${lr.origRawNoSpeechLufs} LUFS -> origNoSpeech=${lr.origNoSpeechLufs} LUFS, origUnderSpeech=${lr.origUnderSpeechLufs} LUFS, final=${lr.finalLufs} LUFS, TruePeak=${lr.finalTruePeakDbtp} dBTP, ramp=${lr.duckTransitionMs}ms`
         );
         console.log(
           `   ↳ mute_speech_keep_music: origNoSpeech=${lrMute.origNoSpeechLufs} LUFS, origUnderSpeech=0%, final=${lrMute.finalLufs} LUFS, TruePeak=${lrMute.finalTruePeakDbtp} dBTP`
@@ -1258,7 +1264,284 @@ async function runTests() {
       }
     }
 
-    console.log(`\n🎉 ALL ${passed}/10 VOICE LOCK BROWSER-FLOW & AUDIT E2E TESTS PASSED (0 live TTS calls)!`);
+    // =========================================================================
+    // TEST 11 (Part 2 & 4): Voice Lock Truncation QA + Fast Complete Warning +
+    // Long Emotional Warning + RMS >=150ms End-Extension + Lost-Audio Report
+    // =========================================================================
+    {
+      const qaTurns = [
+        {
+          id: "R001",
+          speakerId: "HOST_1",
+          speakerName: "Азиз",
+          gender: "male" as const,
+          text: "Assalomu alaykum aziz do'stlar, bugun yangi krossoverni sinovdan o'tkazamiz.",
+          intonationRu: "Дружелюбно",
+          startSec: 0,
+          endSec: 5.0,
+          gapAfterSec: 1.0,
+          nextTurnStartSec: 6.0,
+        },
+        {
+          id: "R002",
+          speakerId: "HOST_2",
+          speakerName: "Вероника",
+          gender: "female" as const,
+          text: "Zaryadlash esimdan chiqib, yonimda rozetka bo'lmasa-chi?",
+          intonationRu: "С лёгким волнением",
+          startSec: 6.0,
+          endSec: 10.5,
+          gapAfterSec: 1.0,
+          nextTurnStartSec: 11.5,
+        },
+        {
+          id: "R003",
+          speakerId: "HOST_2",
+          speakerName: "Вероника",
+          gender: "female" as const,
+          text: "Shahar ichida elektr rejimida juda jim va yumshoq yuradi, to'g'rimi?",
+          intonationRu: "Бодро",
+          startSec: 11.5,
+          endSec: 16.5,
+          gapAfterSec: 1.0,
+          nextTurnStartSec: 17.5,
+        },
+        {
+          id: "R004",
+          speakerId: "HOST_2",
+          speakerName: "Вероника",
+          gender: "female" as const,
+          text: "Ha, albatta, judayam qulay ekan! <laugh>",
+          intonationRu: "Смеясь, с улыбкой",
+          startSec: 17.5,
+          endSec: 21.5,
+          gapAfterSec: 2.5,
+          nextTurnStartSec: 24.0,
+        },
+        {
+          id: "R005",
+          speakerId: "HOST_1",
+          speakerName: "Азиз",
+          gender: "male" as const,
+          text: "Endi esa magistral yo'lda tezlanishni tekshirib ko'ramiz.",
+          intonationRu: "Уверенно",
+          startSec: 24.0,
+          endSec: 28.5,
+          gapAfterSec: 1.5,
+          nextTurnStartSec: 30.0,
+        },
+      ];
+
+      // Speaker HOST_2 turns order:
+      //   idx 0 = R002 -> TRUNCATED last 40% (ratio ~0.60, fits timeline, full-track spokenText full -> MUST fail «вероятно обрезано» ONLY on R002!)
+      //   idx 1 = R003 -> FAST but COMPLETE (ratio 0.55 / >7.5 syl/s, full words heard -> MUST be qa="ok" + warning «быстрая речь»)
+      //   idx 2 = R004 -> LONG EMOTIONAL in available window (duration 4.6s > 1.6x expected, fits 4s+2.5s=6.5s window -> MUST stay qa="ok" + warning)
+      setVoiceLockFakeFaultInjectorForTesting(({ speaker }) => {
+        if (speaker.speakerId === "HOST_2") {
+          return {
+            truncateLastFractionByTurnIndex: { 0: 0.4 },
+            fastCompleteTurnByIndex: { 1: 0.55 },
+            overrideTurnDurationSecByIndex: { 2: 4.6 },
+          };
+        }
+        return null;
+      });
+
+      const host1Voice = {
+        voiceId: AZIZ_VOICE_LOCK_M2.id,
+        voiceType: "prompted" as const,
+        identityVersion: AZIZ_VOICE_LOCK_M2.identityVersion,
+        baseVoice: "Charon",
+        gender: "male" as const,
+        name: "Азиз",
+      };
+      const host2Voice = {
+        voiceId: VERONIKA_VOICE_LOCK_F1.id,
+        voiceType: "prompted" as const,
+        identityVersion: VERONIKA_VOICE_LOCK_F1.identityVersion,
+        baseVoice: "Kore",
+        gender: "female" as const,
+        name: "Вероника",
+      };
+
+      const startQaRes = await fetchJsonChecked(`${baseUrl}/api/podcast/voice-lock/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: authUserA },
+        body: JSON.stringify({
+          turns: qaTurns,
+          host1Voice,
+          host2Voice,
+          masterAudioMode: "time_aligned",
+          totalVideoDurationSec: 32,
+          bypassCache: true,
+        }),
+      });
+      assert.strictEqual(startQaRes.status, 200);
+      const statusQa = await pollUntilSettled(baseUrl, startQaRes.json.jobId, authUserA);
+      setVoiceLockFakeFaultInjectorForTesting(null);
+
+      const host2Track = (statusQa.speakerTracks || []).find((t: any) => t.speakerId === "HOST_2");
+      const host1Track = (statusQa.speakerTracks || []).find((t: any) => t.speakerId === "HOST_1");
+      assert(host2Track && host1Track, "Expected both speaker tracks in status");
+      assert.strictEqual(host1Track.status, "ok", "HOST_1 should pass cleanly");
+      assert.strictEqual(host2Track.status, "failed", "HOST_2 track should be failed due to truncated R002");
+
+      const host2Warnings: string[] = host2Track.warnings || [];
+      assert(
+        host2Warnings.some((w) => w.includes("быстрая речь")),
+        `Expected «быстрая речь» warning for fast-complete R003, got: ${JSON.stringify(host2Warnings)}`
+      );
+      assert(
+        host2Warnings.some((w) => w.includes("clip_duration_ratio_warning") || w.includes("clip_duration_vocal_burst_warning")),
+        `Expected long emotional duration warning for R004, got: ${JSON.stringify(host2Warnings)}`
+      );
+
+      const { turns: qaClips } = await downloadAllClipsChecked(baseUrl, startQaRes.json.jobId, authUserA);
+      const r002 = qaClips.find((c) => c.id === "R002");
+      const r003 = qaClips.find((c) => c.id === "R003");
+      const r004 = qaClips.find((c) => c.id === "R004");
+      const r001 = qaClips.find((c) => c.id === "R001");
+      assert(r002 && r003 && r004 && r001);
+
+      assert.strictEqual(r002.qa, "failed", "Truncated R002 (-40%) MUST be qa='failed'");
+      assert(
+        String(r002.qaReason || "").toLowerCase().includes("вероятно обрезано"),
+        `R002 qaReason must contain «вероятно обрезано», got: ${r002.qaReason}`
+      );
+      assert.strictEqual(r003.qa, "ok", `Fast-complete R003 MUST stay qa='ok' (warning only), got qaReason=${r003.qaReason}`);
+      assert.strictEqual(r004.qa, "ok", `Long emotional R004 in window MUST stay qa='ok' (warning only), got qaReason=${r004.qaReason}`);
+      assert.strictEqual(r001.qa, "ok", "Normal R001 must be qa='ok'");
+
+      // 11b: Verify RMS end-extension (>=150ms silence) rescues an early alignment cut & lost-audio detector catches gap audio
+      const part1 = generateSyntheticTurnPcm(1.2, 240);
+      const shortCommaGap = Buffer.alloc(Math.round(0.06 * PCM_BYTES_PER_SEC), 0); // 60ms internal comma (< 150ms!)
+      const part2Tail = generateSyntheticTurnPcm(0.8, 240); // rest of R027 after comma
+      const realPause1 = Buffer.alloc(Math.round(0.35 * PCM_BYTES_PER_SEC), 0); // 350ms silence (>= 150ms)
+      const orphanIsland = generateSyntheticTurnPcm(0.6, 240); // orphaned sound between R027 and R029
+      const realPause2 = Buffer.alloc(Math.round(0.35 * PCM_BYTES_PER_SEC), 0);
+      const nextTurnAudio = generateSyntheticTurnPcm(1.5, 240); // R029
+      const rawConcat = Buffer.concat([
+        part1,
+        shortCommaGap,
+        part2Tail,
+        realPause1,
+        orphanIsland,
+        realPause2,
+        nextTurnAudio,
+      ]);
+
+      // Alignment wrongly cut R027 at 1.20s (at the 60ms comma) and started R029 at 3.36s
+      const segMap = new Map<number, any>([
+        [0, { startSec: 0, endSec: 1.2, found: true, voice: "female", spokenText: "Zaryadlash esimdan chiqib yonimda rozetka bo'lmasa-chi" }],
+        [1, { startSec: 3.36, endSec: 4.86, found: true, voice: "female", spokenText: "Keyingi gapimiz mana shunday bo'ladi" }],
+      ]);
+      const extSliced = slicePcmByAlignmentSegments(
+        rawConcat,
+        [
+          { index: 0, speaker: "Вероника", text: "Zaryadlash esimdan chiqib, yonimda rozetka bo'lmasa-chi?", gender: "female" },
+          { index: 1, speaker: "Вероника", text: "Keyingi gapimiz mana shunday bo'ladi.", gender: "female" },
+        ],
+        segMap,
+        { extendEndToSilenceMs: 150, turnIds: ["R027", "R029"] }
+      );
+      const rescuedClip0 = extSliced.clips[0];
+      assert(rescuedClip0, "R027 clip should be sliced");
+      assert(
+        rescuedClip0.durationSec >= 1.9,
+        `RMS >=150ms end-extension should rescue the 0.8s tail after 60ms comma (>=1.9s), got ${rescuedClip0.durationSec}s`
+      );
+      assert(
+        extSliced.lostAudioGaps.length === 1 &&
+          extSliced.lostAudioGaps[0].messageRu.includes("потерянный звук") &&
+          extSliced.lostAudioGaps[0].messageRu.includes("R027") &&
+          extSliced.lostAudioGaps[0].messageRu.includes("R029"),
+        `Expected lost-audio report between R027 and R029, got ${JSON.stringify(extSliced.lostAudioGaps)}`
+      );
+
+      console.log(
+        `✅ [11/12] Truncation QA & Slicer: R002(-40%)=failed «вероятно обрезано», R003(fast complete)=ok+«быстрая речь», R004(long emotional)=ok+warning, RMS-ext rescued ${rescuedClip0.durationSec}s, lostAudio="${extSliced.lostAudioGaps[0].messageRu}"`
+      );
+      passed++;
+    }
+
+    // =========================================================================
+    // TEST 12 (Part 3 & 4): Browser Master Length == Loaded Video Metadata (523s)
+    // in BOTH Orders: Video->Import AND Import->Video (plus Post-Synthesis Video Load)
+    // =========================================================================
+    {
+      const tiggoScript = parseReadyScript(fs.readFileSync(FIXTURE_PATH, "utf-8"));
+      assert(
+        tiggoScript.totalDurationSec < 520,
+        `Expected Tiggo 8 script end < 520s (approx 512s), got ${tiggoScript.totalDurationSec}`
+      );
+      const realVideoMetaSec = 523.0;
+
+      // Build lightweight fake-audio turns from the parsed 79-turn script
+      const sampleToneWavB64 = buildWav24k(generateSyntheticTurnPcm(1.0, 220)).toString("base64");
+      const mockSynthTurns = tiggoScript.turns.map((t) => ({
+        ...t,
+        audioBase64: sampleToneWavB64,
+        durationSeconds: 1.0,
+        dubbedDurationSec: 1.0,
+      }));
+
+      // Order A: Upload 523s video FIRST -> Import 512s script SECOND
+      const stA0 = { uploadedVideoDurationSec: 0, totalVideoDurationSec: 0 };
+      const stA1 = applyVideoMetadataDuration(stA0, realVideoMetaSec);
+      assert.strictEqual(stA1.uploadedVideoDurationSec, 523);
+      assert.strictEqual(stA1.totalVideoDurationSec, 523);
+      const stA2 = applyScriptImportDuration(stA1, tiggoScript.totalDurationSec);
+      assert.strictEqual(stA2.uploadedVideoDurationSec, 523, "Import after video must NOT overwrite 523s");
+      assert.strictEqual(stA2.totalVideoDurationSec, 523);
+      const resolvedA = resolveMasterVideoDurationSec({
+        uploadedVideoDurationSec: stA2.uploadedVideoDurationSec,
+        totalVideoDurationSec: stA2.totalVideoDurationSec,
+        turns: mockSynthTurns,
+        noSpeechIntervals: tiggoScript.noSpeechIntervals,
+      });
+      assert.strictEqual(resolvedA, 523);
+      const stitchedA = stitchDialogueTurnsClient({
+        turns: mockSynthTurns,
+        masterAudioMode: "time_aligned",
+        totalVideoDurationSec: resolvedA,
+      });
+      assert(
+        Math.abs(stitchedA.totalDurationSeconds - 523) <= 0.1,
+        `Order A (Video->Import) master MUST be 523s, got ${stitchedA.totalDurationSeconds}s`
+      );
+
+      // Order B: Import 512s script FIRST -> Upload 523s video SECOND
+      const stB0 = { uploadedVideoDurationSec: 0, totalVideoDurationSec: 0 };
+      const stB1 = applyScriptImportDuration(stB0, tiggoScript.totalDurationSec);
+      assert.strictEqual(stB1.uploadedVideoDurationSec, 0);
+      assert.strictEqual(stB1.totalVideoDurationSec, tiggoScript.totalDurationSec);
+      const stB2 = applyVideoMetadataDuration(stB1, realVideoMetaSec);
+      assert.strictEqual(stB2.uploadedVideoDurationSec, 523);
+      assert.strictEqual(stB2.totalVideoDurationSec, 523);
+      const resolvedB = resolveMasterVideoDurationSec({
+        uploadedVideoDurationSec: stB2.uploadedVideoDurationSec,
+        totalVideoDurationSec: stB2.totalVideoDurationSec,
+        turns: mockSynthTurns,
+        noSpeechIntervals: tiggoScript.noSpeechIntervals,
+      });
+      assert.strictEqual(resolvedB, 523);
+      const stitchedB = stitchDialogueTurnsClient({
+        turns: mockSynthTurns,
+        masterAudioMode: "time_aligned",
+        totalVideoDurationSec: resolvedB,
+      });
+      assert(
+        Math.abs(stitchedB.totalDurationSeconds - 523) <= 0.1,
+        `Order B (Import->Video) master MUST be 523s, got ${stitchedB.totalDurationSeconds}s`
+      );
+
+      console.log(
+        `✅ [12/12] Browser Master Duration == Video Metadata (523s vs ${tiggoScript.totalDurationSec}s script): Order A (Video→Import)=${stitchedA.totalDurationSeconds}s, Order B (Import→Video)=${stitchedB.totalDurationSeconds}s`
+      );
+      passed++;
+    }
+
+    console.log(`\n🎉 ALL ${passed}/12 VOICE LOCK BROWSER-FLOW & AUDIT E2E TESTS PASSED (0 live TTS calls)!`);
   } finally {
     setVoiceLockFakeFaultInjectorForTesting(null);
     setTtsPayloadObserverForTesting(null);

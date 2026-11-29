@@ -18,6 +18,7 @@ import {
   generateSyntheticTurnPcm,
   PCM_SAMPLE_RATE,
   PCM_BYTES_PER_SEC,
+  type LostAudioGapReport,
   type ParsedAlignmentRow,
   type SlicedTurnClip,
 } from "./batchAudioSlicer.ts";
@@ -41,16 +42,19 @@ import { recordGoogleTtsCalls, getTtsQuotaStatus } from "../tts/ttsQuotaTracker.
 import {
   type BatchInputTurn,
   type BatchSynthesizedTurnResult,
+  type ClipRetranscriptionVerdict,
   type ResolvedBatchSpeaker,
   type SpeakerVoiceType,
   type TurnQaStatus,
   buildSingleSpeakerVoiceConfig,
   emitTtsPayloadObservation,
+  evaluateClipCompleteness,
   evaluateSubBlockQa,
   fitSlicedTurnToTimecode,
   isStoredVoiceId,
   resolveEffectiveVoiceType,
   stripLegacyPauseArtifacts,
+  tokenizeForQa,
   validateStoredVoiceBeforeTts,
   type ValidatedStoredVoiceInfo,
 } from "./batchDialogueEngine.ts";
@@ -184,6 +188,8 @@ export interface VoiceLockSpeakerTrackReport {
     mfccDistMidEnd: number;
   };
   identityQa: VoiceLockIdentityQaResult;
+  lostAudioGaps?: LostAudioGapReport[];
+  clipRetranscriptionCallsUsed?: number;
 }
 
 export interface VoiceLockExecutionResult {
@@ -249,6 +255,14 @@ export interface VoiceLockFakeFault {
   overrideIdentityQa?: Partial<VoiceLockIdentityQaResult>;
   /** Simulate an unexpected runtime crash/error on this speaker's track during Promise.all */
   throwError?: string;
+  /** Test hook: physically cut off the last fraction (e.g. 0.4 = 40%) of a turn's sliced clip PCM & heard words */
+  truncateLastFractionByTurnIndex?: Record<number, number>;
+  /** Test hook: synthesize a turn at fast speed (ratio e.g. 0.55 or >7.5 syl/s) while keeping full spoken words */
+  fastCompleteTurnByIndex?: Record<number, number>;
+  /** Test hook: override synthetic turn duration in seconds (e.g. long emotional turn >1.6x ratio) */
+  overrideTurnDurationSecByIndex?: Record<number, number>;
+  /** Test hook: explicitly override the heard text returned by suspect clip re-transcription */
+  retranscribeOverrideByTurnIndex?: Record<number, string>;
 }
 
 type VoiceLockFakeFaultInjector = (ctx: {
@@ -927,6 +941,7 @@ async function alignWholeSpeakerTrackWithHydrogen(
   usedApiCall: boolean;
   wallTimeMs: number;
   error?: string;
+  lostAudioGaps: LostAudioGapReport[];
 }> {
   const t0 = Date.now();
   const { rawPcm, speaker, turns, fakeFault } = params;
@@ -960,6 +975,7 @@ async function alignWholeSpeakerTrackWithHydrogen(
         usedApiCall: false,
         wallTimeMs: Date.now() - t0,
         error: `Simulated alignment failure for ${speaker.speakerName}`,
+        lostAudioGaps: [],
       };
     }
 
@@ -986,6 +1002,7 @@ async function alignWholeSpeakerTrackWithHydrogen(
         usedApiCall: false,
         wallTimeMs: Date.now() - t0,
         error: `Fake alignment could not slice all ${turns.length} turns`,
+        lostAudioGaps: [],
       };
     }
 
@@ -1019,9 +1036,23 @@ async function alignWholeSpeakerTrackWithHydrogen(
         continue;
       }
       const c = vad.clips[i];
+      let clipPcm = c.pcm;
+      let clipEndMs = c.endMs;
+      const truncFrac = fakeFault?.truncateLastFractionByTurnIndex?.[i];
+      if (typeof truncFrac === "number" && truncFrac > 0 && truncFrac < 0.9) {
+        const keepBytes = Math.max(
+          Math.round(0.3 * PCM_BYTES_PER_SEC),
+          Math.floor((clipPcm.length * (1 - truncFrac)) / 2) * 2
+        );
+        clipPcm = Buffer.from(clipPcm.subarray(0, Math.min(clipPcm.length, keepBytes)));
+        clipEndMs = Math.max(c.startMs + 100, c.startMs + Math.round((clipPcm.length / PCM_BYTES_PER_SEC) * 1000));
+      }
       const cleanSpoken = turns[i].text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
       clips.push({
         ...c,
+        pcm: clipPcm,
+        endMs: clipEndMs,
+        durationSec: Math.round((clipPcm.length / PCM_BYTES_PER_SEC) * 100) / 100,
         method: "transcribe_aligned",
         spokenText: cleanSpoken,
         detectedVoice: gender,
@@ -1031,7 +1062,7 @@ async function alignWholeSpeakerTrackWithHydrogen(
         turnId: turns[i].turnId,
         index: i,
         startSec: Math.round((c.startMs / 1000) * 1000) / 1000,
-        endSec: Math.round((c.endMs / 1000) * 1000) / 1000,
+        endSec: Math.round((clipEndMs / 1000) * 1000) / 1000,
         spokenText: cleanSpoken,
         found: true,
         confidence: 0.99,
@@ -1044,6 +1075,7 @@ async function alignWholeSpeakerTrackWithHydrogen(
       rows,
       usedApiCall: false,
       wallTimeMs: Date.now() - t0,
+      lostAudioGaps: [],
     };
   }
 
@@ -1196,6 +1228,8 @@ ${turnListText}`;
     silenceCandidates,
     silenceMinMs,
     snapToleranceSec,
+    extendEndToSilenceMs: 150,
+    turnIds: turns.map((t) => t.turnId),
   });
 
   const rows = turns.map((t, i) => {
@@ -1219,7 +1253,251 @@ ${turnListText}`;
     usedApiCall: true,
     wallTimeMs: Date.now() - t0,
     error: parseError,
+    lostAudioGaps: sliced.lostAudioGaps,
   };
+}
+
+// =========================================================================
+// PART 2: BATCHED HYDROGEN RE-TRANSCRIPTION OF SUSPECT SHORT / FAST CLIPS
+// - Triggered for any Voice Lock clip with ratio < 0.65 OR > 7.5 syl/s
+// - Single gemini-4-hydrogen call per track: all suspect sliced clips concatenated
+//   with exact 0.5 s silence between them.
+// - Missing last 2 expected words OR < 75% word match -> qa="failed" «вероятно обрезано»
+//   ONLY on that turn. Complete text -> warning «быстрая речь».
+// =========================================================================
+
+export async function verifySuspectTruncatedClipsWithHydrogen(
+  ai: GoogleGenAI,
+  params: {
+    speaker: ResolvedBatchSpeaker;
+    turns: Array<{
+      turnIndex: number;
+      turnId: string;
+      expectedText: string;
+      pcm: Buffer;
+      found: boolean;
+      method: string;
+    }>;
+    fakeFault?: VoiceLockFakeFault | null;
+  }
+): Promise<{
+  verdicts: Map<number, ClipRetranscriptionVerdict>;
+  usedApiCall: boolean;
+  suspectCount: number;
+  combinedDurationSec: number;
+}> {
+  const { speaker, turns, fakeFault } = params;
+  const verdicts = new Map<number, ClipRetranscriptionVerdict>();
+
+  const suspects: Array<{
+    turnIndex: number;
+    turnId: string;
+    expectedText: string;
+    cleanText: string;
+    pcm: Buffer;
+    actualSec: number;
+    expectedSec: number;
+    turnRatio: number;
+    syllablesPerSec: number;
+  }> = [];
+
+  for (const t of turns) {
+    if (!t.found || t.method === "missing_turn" || t.pcm.length <= 0) continue;
+    const cleanText = stripLegacyPauseArtifacts(t.expectedText);
+    const syl = Math.max(1, countSyllables(cleanText));
+    const expectedSec = Math.max(0.35, syl / 4.8);
+    const actualSec = t.pcm.length / PCM_BYTES_PER_SEC;
+    const turnRatio = actualSec / expectedSec;
+    const syllablesPerSec = actualSec > 0 ? Math.round((syl / actualSec) * 100) / 100 : 999;
+
+    const isSuspect = (syl > 4 && turnRatio < 0.65) || syllablesPerSec > 7.5;
+    if (isSuspect) {
+      suspects.push({
+        turnIndex: t.turnIndex,
+        turnId: t.turnId,
+        expectedText: t.expectedText,
+        cleanText,
+        pcm: t.pcm,
+        actualSec,
+        expectedSec,
+        turnRatio,
+        syllablesPerSec,
+      });
+    }
+  }
+
+  if (suspects.length === 0) {
+    return { verdicts, usedApiCall: false, suspectCount: 0, combinedDurationSec: 0 };
+  }
+
+  // Concatenate ALL suspect sliced clips with exact 0.5 s silence between them
+  const silenceHalfSec = Buffer.alloc(Math.round(0.5 * PCM_SAMPLE_RATE) * 2, 0);
+  const parts: Buffer[] = [];
+  const intervals: Array<{ idx: number; turnIndex: number; turnId: string; startSec: number; endSec: number }> = [];
+  let cursorSec = 0;
+
+  for (let k = 0; k < suspects.length; k++) {
+    if (k > 0) {
+      parts.push(silenceHalfSec);
+      cursorSec += 0.5;
+    }
+    const s = suspects[k];
+    const clipStart = cursorSec;
+    const clipEnd = clipStart + s.actualSec;
+    parts.push(s.pcm);
+    intervals.push({
+      idx: k,
+      turnIndex: s.turnIndex,
+      turnId: s.turnId,
+      startSec: Math.round(clipStart * 100) / 100,
+      endSec: Math.round(clipEnd * 100) / 100,
+    });
+    cursorSec = clipEnd;
+  }
+
+  const combinedPcm = Buffer.concat(parts);
+  const combinedDurationSec = Math.round((combinedPcm.length / PCM_BYTES_PER_SEC) * 100) / 100;
+
+  // Offline deterministic test mode (DUBBING_FAKE_TTS=1)
+  if (isFakeDubbingTtsEnabled()) {
+    for (const s of suspects) {
+      let heardText = s.cleanText;
+      const override = fakeFault?.retranscribeOverrideByTurnIndex?.[s.turnIndex];
+      const truncFrac = fakeFault?.truncateLastFractionByTurnIndex?.[s.turnIndex];
+      if (typeof override === "string") {
+        heardText = override;
+      } else if (typeof truncFrac === "number" && truncFrac > 0 && truncFrac < 0.9) {
+        const words = tokenizeForQa(s.cleanText);
+        const keepCount = Math.max(1, Math.floor(words.length * (1 - truncFrac)));
+        heardText = words.slice(0, keepCount).join(" ");
+      }
+      const evalRes = evaluateClipCompleteness(s.expectedText, heardText);
+      const reasonRu = evalRes.complete
+        ? undefined
+        : `вероятно обрезано (совпало ${Math.round(evalRes.wordMatchRatio * 100)}% слов${
+            !evalRes.lastTwoWordsOk ? ", отсутствуют последние 2 слова" : ""
+          }; расшифровка клипа: «${heardText}»)`;
+      verdicts.set(s.turnIndex, {
+        turnIndex: s.turnIndex,
+        turnId: s.turnId,
+        expectedText: s.expectedText,
+        heardText,
+        wordMatchRatio: evalRes.wordMatchRatio,
+        lastTwoWordsOk: evalRes.lastTwoWordsOk,
+        complete: evalRes.complete,
+        syllablesPerSec: s.syllablesPerSec,
+        turnRatio: Math.round(s.turnRatio * 100) / 100,
+        reasonRu,
+      });
+    }
+    return { verdicts, usedApiCall: false, suspectCount: suspects.length, combinedDurationSec };
+  }
+
+  // Live mode: EXACTLY ONE gemini-4-hydrogen call for all suspect clips on this track
+  const uploadWav =
+    combinedPcm.length + 44 > 10 * 1024 * 1024
+      ? buildCompact16kWavFromPcm24k(combinedPcm)
+      : buildWav24k(combinedPcm);
+
+  const clipListSpec = intervals
+    .map(
+      (iv) =>
+        `${iv.idx} | ${iv.turnId} | ${iv.startSec.toFixed(2)}s–${iv.endSec.toFixed(2)}s`
+    )
+    .join("\n");
+
+  const prompt = `You are a strict forensic Uzbek speech transcription auditor.
+This ${combinedDurationSec.toFixed(2)}-second audio file contains ${suspects.length} separate sliced clips of speaker "${speaker.speakerName}", placed back-to-back with 0.50 seconds of silence between consecutive clips.
+
+CLIPS (idx | turnId | interval):
+${clipListSpec}
+
+STRICT RULES:
+- For each clip idx from 0 to ${suspects.length - 1}, transcribe VERBATIM in Uzbek Latin script ONLY the words physically spoken and audible inside that exact interval.
+- NEVER guess, autocomplete, or fill in words that are cut off or missing at the end of a clip. If a clip stops mid-sentence or mid-word, stop transcribing right where the audio ends.
+- Return JSON with array "clips" containing { idx, turnId, heardText } for every clip.`;
+
+  const heardByIdx = new Map<number, string>();
+  try {
+    const response = await ai.models.generateContent({
+      model: DUBBING_MODELS_CONFIG.audioAlignmentModel, // gemini-4-hydrogen
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              inlineData: {
+                mimeType: "audio/wav",
+                data: uploadWav.toString("base64"),
+              },
+            },
+            { text: prompt },
+          ],
+        },
+      ],
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            clips: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  idx: { type: Type.INTEGER },
+                  turnId: { type: Type.STRING },
+                  heardText: { type: Type.STRING },
+                },
+                required: ["idx", "turnId", "heardText"],
+              },
+            },
+          },
+          required: ["clips"],
+        },
+      },
+    });
+
+    const rawText = String(response.text || "").trim();
+    const unfenced = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    const parsed = JSON.parse(unfenced);
+    const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.clips) ? parsed.clips : [];
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const idx = typeof item.idx === "number" ? Math.trunc(item.idx) : parseInt(String(item.idx), 10);
+      if (Number.isFinite(idx) && idx >= 0 && idx < suspects.length) {
+        heardByIdx.set(idx, String(item.heardText || "").trim());
+      }
+    }
+  } catch (err: any) {
+    console.warn("[verifySuspectTruncatedClipsWithHydrogen] Hydrogen call failed:", err?.message || err);
+  }
+
+  for (let k = 0; k < suspects.length; k++) {
+    const s = suspects[k];
+    const heardText = heardByIdx.get(k) ?? "";
+    const evalRes = evaluateClipCompleteness(s.expectedText, heardText);
+    const reasonRu = evalRes.complete
+      ? undefined
+      : `вероятно обрезано (совпало ${Math.round(evalRes.wordMatchRatio * 100)}% слов${
+          !evalRes.lastTwoWordsOk ? ", отсутствуют последние 2 слова" : ""
+        }; расшифровка клипа: «${heardText || "пусто"}»)`;
+    verdicts.set(s.turnIndex, {
+      turnIndex: s.turnIndex,
+      turnId: s.turnId,
+      expectedText: s.expectedText,
+      heardText,
+      wordMatchRatio: evalRes.wordMatchRatio,
+      lastTwoWordsOk: evalRes.lastTwoWordsOk,
+      complete: evalRes.complete,
+      syllablesPerSec: s.syllablesPerSec,
+      turnRatio: Math.round(s.turnRatio * 100) / 100,
+      reasonRu,
+    });
+  }
+
+  return { verdicts, usedApiCall: true, suspectCount: suspects.length, combinedDurationSec };
 }
 
 // =========================================================================
@@ -1929,10 +2207,23 @@ export async function executePreparedVoiceLockPlan(
         if (isFakeDubbingTtsEnabled()) {
           const freq = gender === "female" ? 235 : 135;
           const fakeBlock = generateSyntheticBlockPcm(
-            job.preparedTexts.map((txt) => ({
-              syllables: Math.max(1, countSyllables(txt)),
-              speakerKey: `${sp.speakerId}_${freq}`,
-            })),
+            job.preparedTexts.map((txt, idx) => {
+              const syl = Math.max(1, countSyllables(txt));
+              const expSec = Math.max(0.35, syl / 4.8);
+              const explicitDur = fakeFault?.overrideTurnDurationSecByIndex?.[idx];
+              const fastRatio = fakeFault?.fastCompleteTurnByIndex?.[idx];
+              const overrideDurationSec =
+                typeof explicitDur === "number" && explicitDur > 0
+                  ? explicitDur
+                  : typeof fastRatio === "number" && fastRatio > 0
+                    ? Math.max(0.35, expSec * fastRatio)
+                    : undefined;
+              return {
+                syllables: syl,
+                speakerKey: `${sp.speakerId}_${freq}`,
+                overrideDurationSec,
+              };
+            }),
             0.45
           );
           rawPcm = fakeBlock.pcm;
@@ -2091,6 +2382,22 @@ export async function executePreparedVoiceLockPlan(
           style: job.preparedStyles[i],
         }));
 
+        // Part 2: Batched Hydrogen re-transcription on any suspect short (<0.65 ratio) or fast (>7.5 syl/s) sliced clips
+        const clipRetrans = await verifySuspectTruncatedClipsWithHydrogen(ai, {
+          speaker: sp,
+          turns: job.turns.map((t, i) => ({
+            turnIndex: i,
+            turnId: t.id,
+            expectedText: job.preparedTexts[i],
+            pcm: leveledPcms[i],
+            found: Boolean(aligned.rows[i]?.found),
+            method: qaSlicedClips[i].method,
+          })),
+          fakeFault,
+        });
+        const spClipRetransCalls = clipRetrans.usedApiCall ? 1 : 0;
+        spAlignCalls += spClipRetransCalls;
+
         const singleSpeakerMap = new Map<string, ResolvedBatchSpeaker>([[sp.speakerId, sp]]);
         const qaEval = evaluateSubBlockQa({
           expectedTurns: expectedQaTurns,
@@ -2101,6 +2408,7 @@ export async function executePreparedVoiceLockPlan(
           transcriptText: aligned.rows.map((r) => r.spokenText).filter(Boolean).join(" "),
           speakerMap: singleSpeakerMap,
           voiceLockMode: true,
+          clipRetranscriptionResults: clipRetrans.verdicts,
         });
 
         if (!qaEval.passed) {
@@ -2254,7 +2562,10 @@ export async function executePreparedVoiceLockPlan(
             fromCache: false,
             status: trackStatus,
             failureReasons: trackFailureReasons,
-            warnings: qaEval.warnings || [],
+            warnings: [
+              ...(qaEval.warnings || []),
+              ...(aligned.lostAudioGaps || []).map((g) => g.messageRu),
+            ],
             badClipIndices: sortedBadIndices,
             okTurns: okTurnsCount,
             failedTurns: failedTurnsCount,
@@ -2275,6 +2586,8 @@ export async function executePreparedVoiceLockPlan(
             turnDetails,
             acoustics: idQaRes.acoustics,
             identityQa: idQaRes.identityQa,
+            lostAudioGaps: aligned.lostAudioGaps || [],
+            clipRetranscriptionCallsUsed: spClipRetransCalls,
           },
           clipsByGlobalIndex,
           ttsCallsUsed: spTtsCalls,
@@ -3094,12 +3407,24 @@ export async function regenerateVoiceLockTurns(
   );
   const leveledPcms = leveled.map((l, i) => l?.pcm ?? rawClipPcms[i]);
 
-  // Text + alignment QA on context block
+  // Text + alignment QA on context block (+ batched Hydrogen re-transcription for any short/fast suspect clips)
   const expectedQaTurns: BatchInputTurn[] = contextTurns.map((t, i) => ({
     ...t,
     cleanSpeechText: preparedTexts[i],
     style: preparedStyles[i],
   }));
+  const ctxClipRetrans = await verifySuspectTruncatedClipsWithHydrogen(ai, {
+    speaker,
+    turns: contextTurns.map((t, i) => ({
+      turnIndex: i,
+      turnId: t.id,
+      expectedText: preparedTexts[i],
+      pcm: leveledPcms[i],
+      found: Boolean(aligned.rows[i]?.found),
+      method: qaSlicedClips[i].method,
+    })),
+    fakeFault,
+  });
   const singleSpeakerMap = new Map<string, ResolvedBatchSpeaker>([[speaker.speakerId, speaker]]);
   const qaEval = evaluateSubBlockQa({
     expectedTurns: expectedQaTurns,
@@ -3107,6 +3432,7 @@ export async function regenerateVoiceLockTurns(
     transcriptText: aligned.rows.map((r) => r.spokenText).filter(Boolean).join(" "),
     speakerMap: singleSpeakerMap,
     voiceLockMode: true,
+    clipRetranscriptionResults: ctxClipRetrans.verdicts,
   });
   const badCtxIdxSet = new Set<number>(qaEval.badClipIndices || []);
 

@@ -442,3 +442,85 @@ export function computeShortTurnInfo(turn: {
   };
 }
 
+export interface MasterVideoDurationState {
+  /** Authoritative duration read from the currently loaded video's metadata (0 if no video loaded). */
+  uploadedVideoDurationSec: number;
+  /** Effective project total duration shown in UI and passed to master stitcher. */
+  totalVideoDurationSec: number;
+}
+
+function validPositiveSec(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0;
+}
+
+/**
+ * Pure transition when a video's real metadata duration is obtained (browser onloadedmetadata or server ffprobe).
+ * Always replaces uploadedVideoDurationSec with the loaded video's real metadata duration so master length matches the video.
+ */
+export function applyVideoMetadataDuration(
+  _prev: MasterVideoDurationState,
+  videoMetadataDurationSec: number
+): MasterVideoDurationState {
+  const dur = validPositiveSec(videoMetadataDurationSec);
+  if (dur <= 0) return _prev;
+  return {
+    uploadedVideoDurationSec: dur,
+    totalVideoDurationSec: dur,
+  };
+}
+
+/**
+ * Pure transition when a script is imported (before OR after video upload).
+ * NEVER overwrites an already-loaded video's metadata duration with a shorter script end time (e.g. 512s vs 523s video).
+ */
+export function applyScriptImportDuration(
+  prev: MasterVideoDurationState,
+  scriptDurationSec: number
+): MasterVideoDurationState {
+  const loadedVideoDur = validPositiveSec(prev.uploadedVideoDurationSec);
+  if (loadedVideoDur > 0) {
+    return {
+      uploadedVideoDurationSec: loadedVideoDur,
+      totalVideoDurationSec: loadedVideoDur,
+    };
+  }
+  const scriptDur = validPositiveSec(scriptDurationSec);
+  return {
+    uploadedVideoDurationSec: 0,
+    totalVideoDurationSec: scriptDur > 0 ? scriptDur : validPositiveSec(prev.totalVideoDurationSec),
+  };
+}
+
+/**
+ * Resolves the exact target duration (in seconds) for browser-side master WAV stitching (`stitchDialogueTurnsClient`).
+ * Priority:
+ *   1. Loaded video's real metadata duration (`uploadedVideoDurationSec` or live `<video>.duration`) ALWAYS wins
+ *      regardless of whether the user uploaded the video BEFORE or AFTER importing the script.
+ *   2. Only when no video is loaded, falls back to max(totalVideoDurationSec, last turn endSec, last noSpeech endSec).
+ */
+export function resolveMasterVideoDurationSec(input: {
+  uploadedVideoDurationSec?: number | null;
+  liveVideoElementDurationSec?: number | null;
+  totalVideoDurationSec?: number | null;
+  turns?: Array<{ endSec?: number; endTime?: number }>;
+  noSpeechIntervals?: Array<{ endSec?: number }>;
+}): number {
+  const liveVideoDur = validPositiveSec(input.liveVideoElementDurationSec);
+  const storedVideoDur = validPositiveSec(input.uploadedVideoDurationSec);
+  const videoMetaDur = liveVideoDur > 0 ? liveVideoDur : storedVideoDur;
+  if (videoMetaDur > 0) {
+    return videoMetaDur;
+  }
+
+  let maxFallback = validPositiveSec(input.totalVideoDurationSec);
+  for (const t of input.turns || []) {
+    maxFallback = Math.max(maxFallback, validPositiveSec(t.endSec), validPositiveSec(t.endTime));
+  }
+  for (const n of input.noSpeechIntervals || []) {
+    maxFallback = Math.max(maxFallback, validPositiveSec(n.endSec));
+  }
+  return maxFallback;
+}
+
+
