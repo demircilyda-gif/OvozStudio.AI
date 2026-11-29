@@ -182,11 +182,38 @@ export interface VoiceLockExecutionResult {
 // FAKE TEST HOOKS (used only in automated tests with DUBBING_FAKE_TTS=1)
 // =========================================================================
 
+export type VoiceLockSpeakerStage =
+  | "validating_voice"
+  | "tts"
+  | "aligning"
+  | "identity_qa"
+  | "done"
+  | "failed";
+
+export interface VoiceLockSpeakerProgress {
+  speakerId: string;
+  speakerName: string;
+  gender: "male" | "female";
+  voiceId: string;
+  identityVersion: string;
+  stage: VoiceLockSpeakerStage;
+  progress: number; // 0..100
+  statusTextRu: string;
+  error?: string | null;
+  fromCache?: boolean;
+  turnsCount: number;
+  okTurns?: number;
+  failedTurns?: number;
+  ttsCallsUsed?: number;
+}
+
 export interface VoiceLockFakeFault {
   failAlignmentForSpeaker?: boolean;
   failTurnIndex?: number;
   failIdentityQa?: boolean;
   overrideIdentityQa?: Partial<VoiceLockIdentityQaResult>;
+  /** Simulate an unexpected runtime crash/error on this speaker's track during Promise.all */
+  throwError?: string;
 }
 
 type VoiceLockFakeFaultInjector = (ctx: {
@@ -1121,7 +1148,66 @@ Return strictly JSON matching the schema with a concise Russian explanation in e
 // MAIN VOICE LOCK ENTRY POINT (`voiceLockMode: "full_speaker_tracks"`)
 // =========================================================================
 
-export async function synthesizeDialogueInVoiceLockMode(
+export interface PreparedVoiceLockSpeakerJob {
+  speakerId: string;
+  speaker: ResolvedBatchSpeaker;
+  voiceType: SpeakerVoiceType;
+  voiceId: string;
+  identityVersion: string;
+  validatedVoice: ValidatedStoredVoiceInfo;
+  turns: BatchInputTurn[];
+  preparedTexts: string[];
+  preparedStyles: string[];
+  expectedSpeechSec: number;
+  estimatedTokens: number;
+  cacheKey: string;
+}
+
+export interface PreparedVoiceLockPlan {
+  rawInputTurns: BatchInputTurn[];
+  strictTimeWindow: boolean;
+  useDeliveryEmotions: boolean;
+  bypassCache: boolean;
+  onlySpeakerId?: string;
+  jobs: PreparedVoiceLockSpeakerJob[];
+}
+
+export function validateVoiceLockDistinctVoices(speakers: ResolvedBatchSpeaker[]): void {
+  if (speakers.length < 2) return;
+
+  for (let i = 0; i < speakers.length; i++) {
+    for (let j = i + 1; j < speakers.length; j++) {
+      const a = speakers[i];
+      const b = speakers[j];
+      const genderA = a.gender === "female" ? "female" : "male";
+      const genderB = b.gender === "female" ? "female" : "male";
+      const vidA = String(a.voiceId || "").trim();
+      const vidB = String(b.voiceId || "").trim();
+      const vtA = resolveEffectiveVoiceType(a);
+      const vtB = resolveEffectiveVoiceType(b);
+      const validA = (vtA === "prompted" || vtA === "replicated") && isStoredVoiceId(vidA);
+      const validB = (vtB === "prompted" || vtB === "replicated") && isStoredVoiceId(vidB);
+
+      const sameVoice = Boolean(vidA && vidB && vidA.toLowerCase() === vidB.toLowerCase());
+      const sameGender = genderA === genderB;
+
+      if (sameGender && (sameVoice || !validA || !validB)) {
+        if (genderA === "female") {
+          throw new Error("Для двух женских ведущих нужен второй постоянный голос");
+        }
+        throw new Error("Для двух мужских ведущих нужен второй постоянный голос");
+      }
+
+      if (sameVoice) {
+        throw new Error(
+          `Для двух ведущих нужны разные постоянные голоса (сейчас у обоих указан ${vidA}).`
+        );
+      }
+    }
+  }
+}
+
+export async function validateVoiceLockPreflight(
   ai: GoogleGenAI,
   params: {
     turns: BatchInputTurn[];
@@ -1130,10 +1216,9 @@ export async function synthesizeDialogueInVoiceLockMode(
     useDeliveryEmotions?: boolean;
     pronunciationDictionary?: ReadonlyArray<Partial<PronunciationDictionaryEntry>> | null;
     bypassCache?: boolean;
-    /** Optional: regenerate ONLY this speaker's full track (1 TTS call) */
     onlySpeakerId?: string;
   }
-): Promise<VoiceLockExecutionResult> {
+): Promise<PreparedVoiceLockPlan> {
   const {
     turns: rawInputTurns,
     speakerMap,
@@ -1179,7 +1264,9 @@ export async function synthesizeDialogueInVoiceLockMode(
     : speakerOrder;
 
   if (onlySpeakerId && targetSpeakerIds.length === 0) {
-    throw new Error(`Спикер ${onlySpeakerId} не найден в сценарии для перегенерации трека Voice Lock.`);
+    throw new Error(
+      `Спикер ${onlySpeakerId} не найден в сценарии для перегенерации трека Voice Lock.`
+    );
   }
 
   if (!onlySpeakerId && speakerOrder.length !== 2) {
@@ -1188,13 +1275,20 @@ export async function synthesizeDialogueInVoiceLockMode(
     );
   }
 
-  // Strictly validate EVERY target speaker has persistent voice_... ID (never prebuilt, never fallback)
-  const validatedVoicesBySpeaker = new Map<string, ValidatedStoredVoiceInfo>();
+  const targetSpeakers: ResolvedBatchSpeaker[] = [];
   for (const spId of targetSpeakerIds) {
     const sp = speakerMap.get(spId);
     if (!sp) {
       throw new Error(`Не найден профиль голоса для спикера ${spId}.`);
     }
+    targetSpeakers.push(sp);
+  }
+
+  // Check same-gender / duplicate voice BEFORE any network voice check or TTS call
+  validateVoiceLockDistinctVoices(targetSpeakers);
+
+  // Strictly validate EVERY target speaker has persistent voice_... ID (never prebuilt, never fallback)
+  for (const sp of targetSpeakers) {
     const vt = resolveEffectiveVoiceType(sp);
     const vid = String(sp.voiceId || "").trim();
     if ((vt !== "prompted" && vt !== "replicated") || !isStoredVoiceId(vid)) {
@@ -1202,33 +1296,30 @@ export async function synthesizeDialogueInVoiceLockMode(
         `Режим Voice Lock требует постоянный сохранённый голос (voice_...) для спикера «${sp.speakerName}» (получено voiceType=${vt}, voiceId="${vid}"). Подмена на Charon/Kore запрещена.`
       );
     }
-    const validated = await validateStoredVoiceBeforeTts(ai, sp, { forceFresh: true });
-    if (!validated) {
-      throw new Error(`Не удалось проверить сохранённый голос ${vid} для спикера «${sp.speakerName}».`);
-    }
-    validatedVoicesBySpeaker.set(spId, validated);
   }
+
+  // Validate stored voices in parallel so POST /start stays fast (< 2s)
+  const validatedList = await Promise.all(
+    targetSpeakers.map(async (sp) => {
+      const vid = String(sp.voiceId || "").trim();
+      const validated = await validateStoredVoiceBeforeTts(ai, sp, { forceFresh: true });
+      if (!validated) {
+        throw new Error(
+          `Не удалось проверить сохранённый голос ${vid} для спикера «${sp.speakerName}».`
+        );
+      }
+      return { speakerId: sp.speakerId, validated };
+    })
+  );
+  const validatedVoicesBySpeaker = new Map<string, ValidatedStoredVoiceInfo>(
+    validatedList.map((item) => [item.speakerId, item.validated])
+  );
 
   // 2. Prepare per-speaker texts (pronunciation dict -> Uzbek normalizer -> <laugh>) & safe single-emotion styles
   const cleanDict = normalizePronunciationDictionary(pronunciationDictionary || []);
   const decimalStyle = DUBBING_MODELS_CONFIG.decimalPronunciationStyle || "butun";
 
-  interface PreparedSpeakerJob {
-    speakerId: string;
-    speaker: ResolvedBatchSpeaker;
-    voiceType: SpeakerVoiceType;
-    voiceId: string;
-    identityVersion: string;
-    validatedVoice: ValidatedStoredVoiceInfo;
-    turns: BatchInputTurn[];
-    preparedTexts: string[];
-    preparedStyles: string[];
-    expectedSpeechSec: number;
-    estimatedTokens: number;
-    cacheKey: string;
-  }
-
-  const jobs: PreparedSpeakerJob[] = [];
+  const jobs: PreparedVoiceLockSpeakerJob[] = [];
 
   for (const spId of targetSpeakerIds) {
     const sp = speakerMap.get(spId)!;
@@ -1317,7 +1408,675 @@ export async function synthesizeDialogueInVoiceLockMode(
     });
   }
 
-  // 3. Execute 1 continuous single-speaker TTS + 1 Hydrogen alignment + 1 Hydrogen Identity QA per speaker
+  return {
+    rawInputTurns,
+    strictTimeWindow,
+    useDeliveryEmotions,
+    bypassCache,
+    onlySpeakerId,
+    jobs,
+  };
+}
+
+export async function executePreparedVoiceLockPlan(
+  ai: GoogleGenAI,
+  plan: PreparedVoiceLockPlan,
+  options?: {
+    onSpeakerProgress?: (progress: VoiceLockSpeakerProgress) => void;
+  }
+): Promise<VoiceLockExecutionResult> {
+  const { rawInputTurns, strictTimeWindow, bypassCache, onlySpeakerId, jobs } = plan;
+  const emitProgress = (p: VoiceLockSpeakerProgress) => {
+    try {
+      options?.onSpeakerProgress?.(p);
+    } catch {
+      // Never let progress listener break synthesis
+    }
+  };
+
+  interface SpeakerWorkerOutput {
+    track: VoiceLockSpeakerTrackReport;
+    clipsByGlobalIndex: Array<{
+      globalIndex: number;
+      pcm: Buffer;
+      detail: VoiceLockTurnAlignmentDetail;
+      qa: TurnQaStatus;
+      qaReason?: string;
+      speakerTrackStatus: "ok" | "failed";
+      trackCrashed?: boolean;
+    }>;
+    ttsCallsUsed: number;
+    alignmentCallsUsed: number;
+    identityQaCallsUsed: number;
+    ttsWallTimeMs: number;
+    alignmentWallTimeMs: number;
+    provider: "google" | "cache" | "fake" | null;
+  }
+
+  // 3. Execute BOTH speakers' tracks concurrently via Promise.all.
+  // Each speaker worker is isolated in try/catch so if one track fails or crashes,
+  // the other speaker's track STILL completes, saves to cache, and remains downloadable.
+  const workerOutputs: SpeakerWorkerOutput[] = await Promise.all(
+    jobs.map(async (job): Promise<SpeakerWorkerOutput> => {
+      const sp = job.speaker;
+      const gender: "male" | "female" = sp.gender === "female" ? "female" : "male";
+      const voiceConfig = buildSingleSpeakerVoiceConfig(sp);
+
+      const sentStylesSummary = job.turns.map((t, i) => ({
+        turnId: t.id,
+        globalIndex: t.index,
+        intonationRu: String(t.intonationRu || ""),
+        style: job.preparedStyles[i],
+      }));
+
+      const makeProgress = (
+        stage: VoiceLockSpeakerStage,
+        progress: number,
+        statusTextRu: string,
+        extra?: Partial<VoiceLockSpeakerProgress>
+      ): VoiceLockSpeakerProgress => ({
+        speakerId: job.speakerId,
+        speakerName: sp.speakerName,
+        gender,
+        voiceId: job.voiceId,
+        identityVersion: job.identityVersion,
+        stage,
+        progress,
+        statusTextRu,
+        turnsCount: job.turns.length,
+        ...extra,
+      });
+
+      let spTtsCalls = 0;
+      let spAlignCalls = 0;
+      let spIdQaCalls = 0;
+      let spTtsWallMs = 0;
+      let spAlignWallMs = 0;
+      let spProvider: "google" | "cache" | "fake" | null = null;
+
+      try {
+        emitProgress(makeProgress("validating_voice", 10, "Голос проверен, подготовка трека…"));
+
+        // Check whole-speaker Voice Lock cache FIRST (never sub-block cache!)
+        if (!bypassCache) {
+          const cached = loadCachedVoiceLockSpeakerTrack(
+            job.cacheKey,
+            job.turns.length,
+            job.voiceId,
+            job.identityVersion
+          );
+          if (cached) {
+            spProvider = "cache";
+            const rawPcm = Buffer.from(cached.rawPcmBase64, "base64");
+            const rawWavBuffer = buildWav24k(rawPcm);
+            const cachedClips = cached.clipsBase64.map((b64) => Buffer.from(b64, "base64"));
+
+            const clipsByGlobalIndex = job.turns.map((turn, i) => ({
+              globalIndex: turn.index,
+              pcm: cachedClips[i],
+              detail: { ...cached.turnDetails[i], method: `cache:${cached.turnDetails[i].method}` },
+              qa: "ok" as TurnQaStatus,
+              speakerTrackStatus: "ok" as const,
+            }));
+
+            emitProgress(
+              makeProgress("done", 100, "Загружено из кэша Voice Lock", {
+                fromCache: true,
+                okTurns: job.turns.length,
+                failedTurns: 0,
+                ttsCallsUsed: 0,
+              })
+            );
+
+            return {
+              track: {
+                speakerId: job.speakerId,
+                speakerName: sp.speakerName,
+                gender,
+                voiceType: job.voiceType,
+                voiceId: job.voiceId,
+                identityVersion: job.identityVersion,
+                cacheKey: job.cacheKey,
+                fromCache: true,
+                status: "ok",
+                failureReasons: [],
+                warnings: [],
+                badClipIndices: [],
+                okTurns: job.turns.length,
+                failedTurns: 0,
+                turnCount: job.turns.length,
+                partsSentCount: job.turns.length,
+                expectedSpeechSec: job.expectedSpeechSec,
+                estimatedTokens: job.estimatedTokens,
+                rawDurationSec: Math.round((rawPcm.length / PCM_BYTES_PER_SEC) * 100) / 100,
+                ttsCallsUsed: 0,
+                alignmentCallsUsed: 0,
+                identityQaCallsUsed: 0,
+                ttsWallTimeMs: 0,
+                alignmentWallTimeMs: 0,
+                identityQaWallTimeMs: 0,
+                rawPcm,
+                rawWavBuffer,
+                sentStyles: sentStylesSummary,
+                turnDetails: cached.turnDetails,
+                acoustics: cached.acoustics,
+                identityQa: { ...cached.identityQa, usedApiCall: false },
+              },
+              clipsByGlobalIndex,
+              ttsCallsUsed: 0,
+              alignmentCallsUsed: 0,
+              identityQaCallsUsed: 0,
+              ttsWallTimeMs: 0,
+              alignmentWallTimeMs: 0,
+              provider: "cache",
+            };
+          }
+        }
+
+        const fakeFault =
+          isFakeDubbingTtsEnabled() && voiceLockFakeFaultInjector
+            ? voiceLockFakeFaultInjector({ speaker: sp, turns: job.turns })
+            : null;
+
+        // Build single-speaker parts: NO `speaker` field in speechMetadata, ONLY `{ style }`!
+        const requestParts = job.turns.map((_t, i) => ({
+          text: job.preparedTexts[i],
+          speechMetadata: {
+            style: job.preparedStyles[i],
+          },
+        }));
+
+        emitTtsPayloadObservation({
+          channel: "google_voice_lock",
+          voiceConfig,
+          usedMultiSpeaker: false,
+          speakerId: sp.speakerId,
+          voiceId: job.voiceId,
+          voiceType: job.voiceType,
+          identityVersion: job.identityVersion,
+          parts: requestParts.map((p) => ({
+            text: p.text,
+            style: p.speechMetadata.style,
+          })),
+        });
+
+        emitProgress(
+          makeProgress("tts", 25, `Озвучка трека (${job.turns.length} реплик, 1 запрос TTS)…`)
+        );
+
+        if (fakeFault?.throwError) {
+          throw new Error(fakeFault.throwError);
+        }
+
+        // Execute EXACTLY ONE TTS call for this speaker (NO retries, NO fallback, NO kie.ai!)
+        let rawPcm: Buffer;
+        const tTtsStart = Date.now();
+        if (isFakeDubbingTtsEnabled()) {
+          const freq = gender === "female" ? 235 : 135;
+          const fakeBlock = generateSyntheticBlockPcm(
+            job.preparedTexts.map((txt) => ({
+              syllables: Math.max(1, countSyllables(txt)),
+              speakerKey: `${sp.speakerId}_${freq}`,
+            })),
+            0.45
+          );
+          rawPcm = fakeBlock.pcm;
+          spTtsCalls = 1; // Count the logical single-speaker TTS call in fake tests too
+          spProvider = "fake";
+        } else {
+          const resp = await ai.models.generateContent({
+            model: DUBBING_MODELS_CONFIG.ttsDubbingModel, // STRICTLY gemini-3.8-flash-tts
+            contents: [
+              {
+                role: "user",
+                parts: requestParts as any,
+              },
+            ],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig,
+              },
+            },
+          });
+          spTtsCalls = 1;
+          recordGoogleTtsCalls(1);
+          spProvider = "google";
+
+          const resParts = resp.candidates?.[0]?.content?.parts || [];
+          const audioParts = resParts.filter((p: any) => typeof p?.inlineData?.data === "string");
+          if (audioParts.length === 0) {
+            throw new Error(
+              `Gemini TTS вернул пустое аудио для трека Voice Lock спикера «${sp.speakerName}» (${job.voiceId}).`
+            );
+          }
+          const pause300ms = Buffer.alloc(Math.floor(PCM_SAMPLE_RATE * 0.3) * 2);
+          const pieces = audioParts.map((ap: any) =>
+            decodeAudioBytesToPcm24kMono(
+              Buffer.from(ap.inlineData.data, "base64"),
+              ap.inlineData.mimeType
+            )
+          );
+          rawPcm =
+            pieces.length > 1
+              ? Buffer.concat(
+                  pieces.flatMap((buf, idx) => (idx === 0 ? [buf] : [pause300ms, buf]))
+                )
+              : pieces[0];
+        }
+        spTtsWallMs = Date.now() - tTtsStart;
+
+        const rawWavBuffer = buildWav24k(rawPcm);
+        const rawDurationSec = Math.round((rawPcm.length / PCM_BYTES_PER_SEC) * 100) / 100;
+
+        emitProgress(
+          makeProgress("aligning", 60, `Выравнивание ${job.turns.length} реплик (Hydrogen)…`, {
+            ttsCallsUsed: spTtsCalls,
+          })
+        );
+
+        // 4. Separate gemini-4-hydrogen alignment for this speaker's track
+        const aligned = await alignWholeSpeakerTrackWithHydrogen(ai, {
+          rawPcm,
+          speaker: sp,
+          turns: job.turns.map((t, i) => ({
+            turnId: t.id,
+            globalIndex: t.index,
+            text: job.preparedTexts[i],
+            style: job.preparedStyles[i],
+          })),
+          fakeFault,
+        });
+        spAlignCalls = aligned.usedApiCall ? 1 : 0;
+        spAlignWallMs = aligned.wallTimeMs;
+
+        // Prepare raw sliced clips (already RMS-trimmed by slicePcmByAlignmentSegments)
+        const rawClipPcms: Buffer[] = [];
+        const qaSlicedClips: Array<{
+          pcm: Buffer;
+          startMs: number;
+          endMs: number;
+          durationSec: number;
+          method: string;
+          spokenText?: string;
+          detectedVoice?: "male" | "female" | "unknown";
+          boundarySnapped?: boolean;
+          boundaryIssue?: string;
+        }> = [];
+
+        let cursorMs = 0;
+        const trackFailureReasons: string[] = [];
+        if (aligned.error) {
+          trackFailureReasons.push(aligned.error);
+        }
+
+        for (let i = 0; i < job.turns.length; i++) {
+          const clip = aligned.clips[i];
+          const row = aligned.rows[i];
+          if (clip && row.found && clip.pcm.length > 0) {
+            const trimmedPcm = trimSilenceEdgesPcm(clip.pcm);
+            rawClipPcms.push(trimmedPcm);
+            const sMs = Math.max(cursorMs, clip.startMs);
+            const eMs = Math.max(sMs + 100, clip.endMs);
+            qaSlicedClips.push({
+              pcm: trimmedPcm,
+              startMs: sMs,
+              endMs: eMs,
+              durationSec: Math.round((trimmedPcm.length / PCM_BYTES_PER_SEC) * 100) / 100,
+              method: clip.method,
+              spokenText: row.spokenText,
+              detectedVoice: gender,
+              boundarySnapped: row.boundarySnapped,
+              boundaryIssue: row.boundaryIssue,
+            });
+            cursorMs = eMs;
+          } else {
+            const emptyFallback = Buffer.alloc(Math.round(0.35 * PCM_BYTES_PER_SEC), 0);
+            rawClipPcms.push(emptyFallback);
+            const sMs = cursorMs;
+            const eMs = sMs + 350;
+            const issue = row?.boundaryIssue || `missing_turn (${job.turns[i].id})`;
+            trackFailureReasons.push(issue);
+            qaSlicedClips.push({
+              pcm: emptyFallback,
+              startMs: sMs,
+              endMs: eMs,
+              durationSec: 0.35,
+              method: "missing_turn",
+              spokenText: row?.spokenText || "",
+              detectedVoice: "unknown",
+              boundarySnapped: false,
+              boundaryIssue: issue,
+            });
+            cursorMs = eMs;
+          }
+        }
+
+        // Loudness leveling: -18 LUFS regular, -21 LUFS for `softly`, true peak <= -1.0 dBFS
+        const leveled = levelSubBlockClipsLoudness(
+          rawClipPcms.map((pcm, i) => ({
+            pcm,
+            speaker: sp.speakerId,
+            style: job.preparedStyles[i],
+          })),
+          {
+            sampleRate: PCM_SAMPLE_RATE,
+            defaultTargetLufs: -18.0,
+            quietlyTargetLufs: -21.0,
+            ceilingDbfs: -1.0,
+          }
+        );
+
+        const leveledPcms = leveled.map((l, i) => l?.pcm ?? rawClipPcms[i]);
+
+        // Update QA clips with leveled PCMs for text/duration/order evaluation
+        const expectedQaTurns: BatchInputTurn[] = job.turns.map((t, i) => ({
+          ...t,
+          cleanSpeechText: job.preparedTexts[i],
+          style: job.preparedStyles[i],
+        }));
+
+        const singleSpeakerMap = new Map<string, ResolvedBatchSpeaker>([[sp.speakerId, sp]]);
+        const qaEval = evaluateSubBlockQa({
+          expectedTurns: expectedQaTurns,
+          slicedClips: qaSlicedClips.map((c, i) => ({
+            ...c,
+            pcm: leveledPcms[i],
+          })),
+          transcriptText: aligned.rows.map((r) => r.spokenText).filter(Boolean).join(" "),
+          speakerMap: singleSpeakerMap,
+          voiceLockMode: true,
+        });
+
+        if (!qaEval.passed) {
+          for (const r of qaEval.reasons) {
+            if (!trackFailureReasons.includes(r)) trackFailureReasons.push(r);
+          }
+        }
+
+        emitProgress(
+          makeProgress("identity_qa", 85, "Проверка постоянства голоса (Identity QA)…", {
+            ttsCallsUsed: spTtsCalls,
+          })
+        );
+
+        // 5. Voice Identity QA (sample_audio vs beginning / middle / end 30s) + local acoustics
+        const idQaRes = await runVoiceIdentityQaWithHydrogen(ai, {
+          speaker: sp,
+          validatedVoice: job.validatedVoice,
+          rawPcm,
+          fakeFault,
+        });
+        spIdQaCalls = idQaRes.identityQa.usedApiCall ? 1 : 0;
+
+        if (!idQaRes.identityQa.passed) {
+          trackFailureReasons.push(
+            `voice_identity_qa_failed: ${idQaRes.identityQa.explanationRu}`
+          );
+        }
+
+        const trackStatus: "ok" | "failed" =
+          trackFailureReasons.length === 0 && qaEval.passed && idQaRes.identityQa.passed
+            ? "ok"
+            : "failed";
+
+        const turnDetails: VoiceLockTurnAlignmentDetail[] = job.turns.map((t, i) => ({
+          turnId: t.id,
+          globalIndex: t.index,
+          speakerTurnIndex: i,
+          startSec: aligned.rows[i]?.startSec ?? 0,
+          endSec: aligned.rows[i]?.endSec ?? 0,
+          spokenText: aligned.rows[i]?.spokenText ?? "",
+          found: Boolean(aligned.rows[i]?.found),
+          confidence: aligned.rows[i]?.confidence ?? 0,
+          method: qaSlicedClips[i].method,
+          boundarySnapped: Boolean(qaSlicedClips[i].boundarySnapped),
+          boundaryIssue: qaSlicedClips[i].boundaryIssue,
+          sentText: job.preparedTexts[i],
+          sentStyle: job.preparedStyles[i],
+          lufsBefore: leveled[i]?.lufsBefore ?? null,
+          lufsAfter: leveled[i]?.lufsAfter ?? null,
+          truePeakAfterDbfs: leveled[i]?.truePeakAfterDbfs ?? null,
+        }));
+
+        // Track-level status stays "failed" if ANY clip failed or Identity QA failed,
+        // while per-turn qa="failed" & qaReason are assigned ONLY to genuinely bad indices from qaEval.badClipIndices
+        // (plus any missing turns). All other turns of the speaker receive qa="ok".
+        const badIndexSet = new Set<number>(qaEval.badClipIndices || []);
+        for (let i = 0; i < job.turns.length; i++) {
+          if (!aligned.rows[i]?.found || qaSlicedClips[i].method === "missing_turn") {
+            badIndexSet.add(i);
+          }
+        }
+        const sortedBadIndices = Array.from(badIndexSet).sort((a, b) => a - b);
+
+        const clipsByGlobalIndex = job.turns.map((turn, i) => {
+          const isBadTurn = badIndexSet.has(i);
+          const turnReasons = qaEval.perClipReasons?.[i] || [];
+          const perTurnQaReason = isBadTurn
+            ? turnReasons.length > 0
+              ? turnReasons.join("; ")
+              : !aligned.rows[i]?.found || qaSlicedClips[i].method === "missing_turn"
+                ? `turn_${i}_missing_in_alignment`
+                : aligned.rows[i]?.boundaryIssue || "clip_qa_failed"
+            : undefined;
+
+          return {
+            globalIndex: turn.index,
+            pcm: leveledPcms[i],
+            detail: turnDetails[i],
+            qa: (isBadTurn ? "failed" : "ok") as TurnQaStatus,
+            qaReason: perTurnQaReason,
+            speakerTrackStatus: trackStatus,
+          };
+        });
+
+        // Save whole-speaker track to separate Voice Lock cache ONLY when completely passed
+        if (!bypassCache && trackStatus === "ok") {
+          saveCachedVoiceLockSpeakerTrack({
+            v: 1,
+            pipelineVersion: VOICE_LOCK_PIPELINE_VERSION,
+            cacheKey: job.cacheKey,
+            voiceId: job.voiceId,
+            voiceType: job.voiceType,
+            identityVersion: job.identityVersion,
+            model: DUBBING_MODELS_CONFIG.ttsDubbingModel,
+            savedAt: new Date().toISOString(),
+            rawPcmBase64: rawPcm.toString("base64"),
+            clipsBase64: leveledPcms.map((p) => p.toString("base64")),
+            turnDetails,
+            acoustics: idQaRes.acoustics,
+            identityQa: idQaRes.identityQa,
+          });
+        }
+
+        const okTurnsCount = job.turns.length - badIndexSet.size;
+        const failedTurnsCount = badIndexSet.size;
+
+        emitProgress(
+          makeProgress(
+            trackStatus === "ok" ? "done" : "failed",
+            100,
+            trackStatus === "ok"
+              ? `Готово (${okTurnsCount}/${job.turns.length} реплик)`
+              : `Ошибка QA (${trackFailureReasons[0] || "проверка не пройдена"})`,
+            {
+              error: trackStatus === "failed" ? trackFailureReasons.join("; ") : null,
+              fromCache: false,
+              okTurns: okTurnsCount,
+              failedTurns: failedTurnsCount,
+              ttsCallsUsed: spTtsCalls,
+            }
+          )
+        );
+
+        return {
+          track: {
+            speakerId: job.speakerId,
+            speakerName: sp.speakerName,
+            gender,
+            voiceType: job.voiceType,
+            voiceId: job.voiceId,
+            identityVersion: job.identityVersion,
+            cacheKey: job.cacheKey,
+            fromCache: false,
+            status: trackStatus,
+            failureReasons: trackFailureReasons,
+            warnings: qaEval.warnings || [],
+            badClipIndices: sortedBadIndices,
+            okTurns: okTurnsCount,
+            failedTurns: failedTurnsCount,
+            turnCount: job.turns.length,
+            partsSentCount: requestParts.length,
+            expectedSpeechSec: job.expectedSpeechSec,
+            estimatedTokens: job.estimatedTokens,
+            rawDurationSec,
+            ttsCallsUsed: spTtsCalls,
+            alignmentCallsUsed: spAlignCalls,
+            identityQaCallsUsed: spIdQaCalls,
+            ttsWallTimeMs: spTtsWallMs,
+            alignmentWallTimeMs: spAlignWallMs,
+            identityQaWallTimeMs: idQaRes.wallTimeMs,
+            rawPcm,
+            rawWavBuffer,
+            sentStyles: sentStylesSummary,
+            turnDetails,
+            acoustics: idQaRes.acoustics,
+            identityQa: idQaRes.identityQa,
+          },
+          clipsByGlobalIndex,
+          ttsCallsUsed: spTtsCalls,
+          alignmentCallsUsed: spAlignCalls,
+          identityQaCallsUsed: spIdQaCalls,
+          ttsWallTimeMs: spTtsWallMs,
+          alignmentWallTimeMs: spAlignWallMs,
+          provider: spProvider,
+        };
+      } catch (err: any) {
+        const errMsg = String(err?.message || err || "Неизвестная ошибка трека спикера").trim();
+        console.error(
+          `[VOICE LOCK] Speaker track "${sp.speakerName}" (${job.speakerId}) failed:`,
+          errMsg
+        );
+
+        emitProgress(
+          makeProgress("failed", 100, `Ошибка трека: ${errMsg}`, {
+            error: errMsg,
+            fromCache: false,
+            okTurns: 0,
+            failedTurns: job.turns.length,
+            ttsCallsUsed: spTtsCalls,
+          })
+        );
+
+        const emptyDetailList: VoiceLockTurnAlignmentDetail[] = job.turns.map((t, i) => ({
+          turnId: t.id,
+          globalIndex: t.index,
+          speakerTurnIndex: i,
+          startSec: 0,
+          endSec: 0,
+          spokenText: "",
+          found: false,
+          confidence: 0,
+          method: "speaker_track_error",
+          boundarySnapped: false,
+          boundaryIssue: errMsg,
+          sentText: job.preparedTexts[i],
+          sentStyle: job.preparedStyles[i],
+          lufsBefore: null,
+          lufsAfter: null,
+          truePeakAfterDbfs: null,
+        }));
+
+        const clipsByGlobalIndex = job.turns.map((turn, i) => ({
+          globalIndex: turn.index,
+          pcm: Buffer.alloc(0),
+          detail: emptyDetailList[i],
+          qa: "failed" as TurnQaStatus,
+          qaReason: errMsg,
+          speakerTrackStatus: "failed" as const,
+          trackCrashed: true,
+        }));
+
+        const makeEmptySegment = (
+          label: "beginning" | "middle" | "end"
+        ): VoiceLockAcousticsSegment => ({
+          label,
+          startSec: 0,
+          endSec: 0,
+          durSec: 0,
+          f0MedHz: 0,
+          f0P10Hz: 0,
+          f0P90Hz: 0,
+          centroidHz: 0,
+          tiltDb: 0,
+          hnrProxy: 0,
+          mfcc: [],
+        });
+
+        return {
+          track: {
+            speakerId: job.speakerId,
+            speakerName: sp.speakerName,
+            gender,
+            voiceType: job.voiceType,
+            voiceId: job.voiceId,
+            identityVersion: job.identityVersion,
+            cacheKey: job.cacheKey,
+            fromCache: false,
+            status: "failed",
+            failureReasons: [errMsg],
+            warnings: [],
+            badClipIndices: job.turns.map((_, i) => i),
+            okTurns: 0,
+            failedTurns: job.turns.length,
+            turnCount: job.turns.length,
+            partsSentCount: job.turns.length,
+            expectedSpeechSec: job.expectedSpeechSec,
+            estimatedTokens: job.estimatedTokens,
+            rawDurationSec: 0,
+            ttsCallsUsed: spTtsCalls,
+            alignmentCallsUsed: spAlignCalls,
+            identityQaCallsUsed: spIdQaCalls,
+            ttsWallTimeMs: spTtsWallMs,
+            alignmentWallTimeMs: spAlignWallMs,
+            identityQaWallTimeMs: 0,
+            rawPcm: Buffer.alloc(0),
+            rawWavBuffer: Buffer.alloc(0),
+            sentStyles: sentStylesSummary,
+            turnDetails: emptyDetailList,
+            acoustics: {
+              beginning: makeEmptySegment("beginning"),
+              middle: makeEmptySegment("middle"),
+              end: makeEmptySegment("end"),
+              mfccDistBegMid: 0,
+              mfccDistBegEnd: 0,
+              mfccDistMidEnd: 0,
+            },
+            identityQa: {
+              sameSpeakerBeginning: false,
+              sameSpeakerMiddle: false,
+              sameSpeakerEnd: false,
+              driftDetected: true,
+              confidence: 0,
+              explanationRu: `Трек спикера завершился с ошибкой: ${errMsg}`,
+              passed: false,
+              usedApiCall: false,
+            },
+          },
+          clipsByGlobalIndex,
+          ttsCallsUsed: spTtsCalls,
+          alignmentCallsUsed: spAlignCalls,
+          identityQaCallsUsed: spIdQaCalls,
+          ttsWallTimeMs: spTtsWallMs,
+          alignmentWallTimeMs: spAlignWallMs,
+          provider: spProvider,
+        };
+      }
+    })
+  );
+
+  // Merge worker outputs in deterministic speaker order
   const speakerTracks: VoiceLockSpeakerTrackReport[] = [];
   const perGlobalIndexClip = new Map<
     number,
@@ -1327,6 +2086,7 @@ export async function synthesizeDialogueInVoiceLockMode(
       qa: TurnQaStatus;
       qaReason?: string;
       speakerTrackStatus: "ok" | "failed";
+      trackCrashed?: boolean;
     }
   >();
 
@@ -1337,413 +2097,17 @@ export async function synthesizeDialogueInVoiceLockMode(
   let totalAlignWallMs = 0;
   const providersUsed = new Set<"google" | "cache" | "fake">();
 
-  for (const job of jobs) {
-    const sp = job.speaker;
-    const gender: "male" | "female" = sp.gender === "female" ? "female" : "male";
-    const voiceConfig = buildSingleSpeakerVoiceConfig(sp);
-
-    const sentStylesSummary = job.turns.map((t, i) => ({
-      turnId: t.id,
-      globalIndex: t.index,
-      intonationRu: String(t.intonationRu || ""),
-      style: job.preparedStyles[i],
-    }));
-
-    // Check whole-speaker Voice Lock cache FIRST (never sub-block cache!)
-    if (!bypassCache) {
-      const cached = loadCachedVoiceLockSpeakerTrack(
-        job.cacheKey,
-        job.turns.length,
-        job.voiceId,
-        job.identityVersion
-      );
-      if (cached) {
-        providersUsed.add("cache");
-        const rawPcm = Buffer.from(cached.rawPcmBase64, "base64");
-        const rawWavBuffer = buildWav24k(rawPcm);
-        const cachedClips = cached.clipsBase64.map((b64) => Buffer.from(b64, "base64"));
-
-        for (let i = 0; i < job.turns.length; i++) {
-          const turn = job.turns[i];
-          const detail = cached.turnDetails[i];
-          perGlobalIndexClip.set(turn.index, {
-            pcm: cachedClips[i],
-            detail: { ...detail, method: `cache:${detail.method}` },
-            qa: "ok",
-            speakerTrackStatus: "ok",
-          });
-        }
-
-        speakerTracks.push({
-          speakerId: job.speakerId,
-          speakerName: sp.speakerName,
-          gender,
-          voiceType: job.voiceType,
-          voiceId: job.voiceId,
-          identityVersion: job.identityVersion,
-          cacheKey: job.cacheKey,
-          fromCache: true,
-          status: "ok",
-          failureReasons: [],
-          warnings: [],
-          badClipIndices: [],
-          okTurns: job.turns.length,
-          failedTurns: 0,
-          turnCount: job.turns.length,
-          partsSentCount: job.turns.length,
-          expectedSpeechSec: job.expectedSpeechSec,
-          estimatedTokens: job.estimatedTokens,
-          rawDurationSec: Math.round((rawPcm.length / PCM_BYTES_PER_SEC) * 100) / 100,
-          ttsCallsUsed: 0,
-          alignmentCallsUsed: 0,
-          identityQaCallsUsed: 0,
-          ttsWallTimeMs: 0,
-          alignmentWallTimeMs: 0,
-          identityQaWallTimeMs: 0,
-          rawPcm,
-          rawWavBuffer,
-          sentStyles: sentStylesSummary,
-          turnDetails: cached.turnDetails,
-          acoustics: cached.acoustics,
-          identityQa: { ...cached.identityQa, usedApiCall: false },
-        });
-        continue;
-      }
+  for (const out of workerOutputs) {
+    speakerTracks.push(out.track);
+    totalTtsCalls += out.ttsCallsUsed;
+    totalAlignmentCalls += out.alignmentCallsUsed;
+    totalIdentityQaCalls += out.identityQaCallsUsed;
+    totalTtsWallMs += out.ttsWallTimeMs;
+    totalAlignWallMs += out.alignmentWallTimeMs;
+    if (out.provider) providersUsed.add(out.provider);
+    for (const c of out.clipsByGlobalIndex) {
+      perGlobalIndexClip.set(c.globalIndex, c);
     }
-
-    const fakeFault =
-      isFakeDubbingTtsEnabled() && voiceLockFakeFaultInjector
-        ? voiceLockFakeFaultInjector({ speaker: sp, turns: job.turns })
-        : null;
-
-    // Build single-speaker parts: NO `speaker` field in speechMetadata, ONLY `{ style }`!
-    const requestParts = job.turns.map((_t, i) => ({
-      text: job.preparedTexts[i],
-      speechMetadata: {
-        style: job.preparedStyles[i],
-      },
-    }));
-
-    emitTtsPayloadObservation({
-      channel: "google_voice_lock",
-      voiceConfig,
-      usedMultiSpeaker: false,
-      speakerId: sp.speakerId,
-      voiceId: job.voiceId,
-      voiceType: job.voiceType,
-      identityVersion: job.identityVersion,
-      parts: requestParts.map((p) => ({
-        text: p.text,
-        style: p.speechMetadata.style,
-      })),
-    });
-
-    // Execute EXACTLY ONE TTS call for this speaker (NO retries, NO fallback, NO kie.ai!)
-    let rawPcm: Buffer;
-    let spTtsCalls = 0;
-    const tTtsStart = Date.now();
-    if (isFakeDubbingTtsEnabled()) {
-      const freq = gender === "female" ? 235 : 135;
-      const fakeBlock = generateSyntheticBlockPcm(
-        job.preparedTexts.map((txt) => ({
-          syllables: Math.max(1, countSyllables(txt)),
-          speakerKey: `${sp.speakerId}_${freq}`,
-        })),
-        0.45
-      );
-      rawPcm = fakeBlock.pcm;
-      spTtsCalls = 1; // Count the logical single-speaker TTS call in fake tests too
-      providersUsed.add("fake");
-    } else {
-      const resp = await ai.models.generateContent({
-        model: DUBBING_MODELS_CONFIG.ttsDubbingModel, // STRICTLY gemini-3.8-flash-tts
-        contents: [
-          {
-            role: "user",
-            parts: requestParts as any,
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig,
-          },
-        },
-      });
-      spTtsCalls = 1;
-      recordGoogleTtsCalls(1);
-      providersUsed.add("google");
-
-      const resParts = resp.candidates?.[0]?.content?.parts || [];
-      const audioParts = resParts.filter((p: any) => typeof p?.inlineData?.data === "string");
-      if (audioParts.length === 0) {
-        throw new Error(
-          `Gemini TTS вернул пустое аудио для трека Voice Lock спикера «${sp.speakerName}» (${job.voiceId}).`
-        );
-      }
-      const pause300ms = Buffer.alloc(Math.floor(PCM_SAMPLE_RATE * 0.3) * 2);
-      const pieces = audioParts.map((ap: any) =>
-        decodeAudioBytesToPcm24kMono(
-          Buffer.from(ap.inlineData.data, "base64"),
-          ap.inlineData.mimeType
-        )
-      );
-      rawPcm =
-        pieces.length > 1
-          ? Buffer.concat(pieces.flatMap((buf, idx) => (idx === 0 ? [buf] : [pause300ms, buf])))
-          : pieces[0];
-    }
-    const spTtsWallMs = Date.now() - tTtsStart;
-    totalTtsCalls += spTtsCalls;
-    totalTtsWallMs += spTtsWallMs;
-
-    const rawWavBuffer = buildWav24k(rawPcm);
-    const rawDurationSec = Math.round((rawPcm.length / PCM_BYTES_PER_SEC) * 100) / 100;
-
-    // 4. Separate gemini-4-hydrogen alignment for this speaker's track
-    const aligned = await alignWholeSpeakerTrackWithHydrogen(ai, {
-      rawPcm,
-      speaker: sp,
-      turns: job.turns.map((t, i) => ({
-        turnId: t.id,
-        globalIndex: t.index,
-        text: job.preparedTexts[i],
-        style: job.preparedStyles[i],
-      })),
-      fakeFault,
-    });
-    const spAlignCalls = aligned.usedApiCall ? 1 : 0;
-    totalAlignmentCalls += spAlignCalls;
-    totalAlignWallMs += aligned.wallTimeMs;
-
-    // Prepare raw sliced clips (already RMS-trimmed by slicePcmByAlignmentSegments)
-    const rawClipPcms: Buffer[] = [];
-    const qaSlicedClips: Array<{
-      pcm: Buffer;
-      startMs: number;
-      endMs: number;
-      durationSec: number;
-      method: string;
-      spokenText?: string;
-      detectedVoice?: "male" | "female" | "unknown";
-      boundarySnapped?: boolean;
-      boundaryIssue?: string;
-    }> = [];
-
-    let cursorMs = 0;
-    const trackFailureReasons: string[] = [];
-    if (aligned.error) {
-      trackFailureReasons.push(aligned.error);
-    }
-
-    for (let i = 0; i < job.turns.length; i++) {
-      const clip = aligned.clips[i];
-      const row = aligned.rows[i];
-      if (clip && row.found && clip.pcm.length > 0) {
-        const trimmedPcm = trimSilenceEdgesPcm(clip.pcm);
-        rawClipPcms.push(trimmedPcm);
-        const sMs = Math.max(cursorMs, clip.startMs);
-        const eMs = Math.max(sMs + 100, clip.endMs);
-        qaSlicedClips.push({
-          pcm: trimmedPcm,
-          startMs: sMs,
-          endMs: eMs,
-          durationSec: Math.round((trimmedPcm.length / PCM_BYTES_PER_SEC) * 100) / 100,
-          method: clip.method,
-          spokenText: row.spokenText,
-          detectedVoice: gender,
-          boundarySnapped: row.boundarySnapped,
-          boundaryIssue: row.boundaryIssue,
-        });
-        cursorMs = eMs;
-      } else {
-        const emptyFallback = Buffer.alloc(Math.round(0.35 * PCM_BYTES_PER_SEC), 0);
-        rawClipPcms.push(emptyFallback);
-        const sMs = cursorMs;
-        const eMs = sMs + 350;
-        const issue = row?.boundaryIssue || `missing_turn (${job.turns[i].id})`;
-        trackFailureReasons.push(issue);
-        qaSlicedClips.push({
-          pcm: emptyFallback,
-          startMs: sMs,
-          endMs: eMs,
-          durationSec: 0.35,
-          method: "missing_turn",
-          spokenText: row?.spokenText || "",
-          detectedVoice: "unknown",
-          boundarySnapped: false,
-          boundaryIssue: issue,
-        });
-        cursorMs = eMs;
-      }
-    }
-
-    // Loudness leveling: -18 LUFS regular, -21 LUFS for `softly`, true peak <= -1.0 dBFS
-    const leveled = levelSubBlockClipsLoudness(
-      rawClipPcms.map((pcm, i) => ({
-        pcm,
-        speaker: sp.speakerId,
-        style: job.preparedStyles[i],
-      })),
-      {
-        sampleRate: PCM_SAMPLE_RATE,
-        defaultTargetLufs: -18.0,
-        quietlyTargetLufs: -21.0,
-        ceilingDbfs: -1.0,
-      }
-    );
-
-    const leveledPcms = leveled.map((l, i) => l?.pcm ?? rawClipPcms[i]);
-
-    // Update QA clips with leveled PCMs for text/duration/order evaluation
-    const expectedQaTurns: BatchInputTurn[] = job.turns.map((t, i) => ({
-      ...t,
-      cleanSpeechText: job.preparedTexts[i],
-      style: job.preparedStyles[i],
-    }));
-
-    const singleSpeakerMap = new Map<string, ResolvedBatchSpeaker>([[sp.speakerId, sp]]);
-    const qaEval = evaluateSubBlockQa({
-      expectedTurns: expectedQaTurns,
-      slicedClips: qaSlicedClips.map((c, i) => ({
-        ...c,
-        pcm: leveledPcms[i],
-      })),
-      transcriptText: aligned.rows.map((r) => r.spokenText).filter(Boolean).join(" "),
-      speakerMap: singleSpeakerMap,
-      voiceLockMode: true,
-    });
-
-    if (!qaEval.passed) {
-      for (const r of qaEval.reasons) {
-        if (!trackFailureReasons.includes(r)) trackFailureReasons.push(r);
-      }
-    }
-
-    // 5. Voice Identity QA (sample_audio vs beginning / middle / end 30s) + local acoustics
-    const idQaRes = await runVoiceIdentityQaWithHydrogen(ai, {
-      speaker: sp,
-      validatedVoice: job.validatedVoice,
-      rawPcm,
-      fakeFault,
-    });
-    const spIdQaCalls = idQaRes.identityQa.usedApiCall ? 1 : 0;
-    totalIdentityQaCalls += spIdQaCalls;
-
-    if (!idQaRes.identityQa.passed) {
-      trackFailureReasons.push(
-        `voice_identity_qa_failed: ${idQaRes.identityQa.explanationRu}`
-      );
-    }
-
-    const trackStatus: "ok" | "failed" =
-      trackFailureReasons.length === 0 && qaEval.passed && idQaRes.identityQa.passed
-        ? "ok"
-        : "failed";
-
-    const turnDetails: VoiceLockTurnAlignmentDetail[] = job.turns.map((t, i) => ({
-      turnId: t.id,
-      globalIndex: t.index,
-      speakerTurnIndex: i,
-      startSec: aligned.rows[i]?.startSec ?? 0,
-      endSec: aligned.rows[i]?.endSec ?? 0,
-      spokenText: aligned.rows[i]?.spokenText ?? "",
-      found: Boolean(aligned.rows[i]?.found),
-      confidence: aligned.rows[i]?.confidence ?? 0,
-      method: qaSlicedClips[i].method,
-      boundarySnapped: Boolean(qaSlicedClips[i].boundarySnapped),
-      boundaryIssue: qaSlicedClips[i].boundaryIssue,
-      sentText: job.preparedTexts[i],
-      sentStyle: job.preparedStyles[i],
-      lufsBefore: leveled[i]?.lufsBefore ?? null,
-      lufsAfter: leveled[i]?.lufsAfter ?? null,
-      truePeakAfterDbfs: leveled[i]?.truePeakAfterDbfs ?? null,
-    }));
-
-    // Track-level status stays "failed" if ANY clip failed or Identity QA failed,
-    // while per-turn qa="failed" & qaReason are assigned ONLY to genuinely bad indices from qaEval.badClipIndices
-    // (plus any missing turns). All other turns of the speaker receive qa="ok".
-    const badIndexSet = new Set<number>(qaEval.badClipIndices || []);
-    for (let i = 0; i < job.turns.length; i++) {
-      if (!aligned.rows[i]?.found || qaSlicedClips[i].method === "missing_turn") {
-        badIndexSet.add(i);
-      }
-    }
-    const sortedBadIndices = Array.from(badIndexSet).sort((a, b) => a - b);
-
-    for (let i = 0; i < job.turns.length; i++) {
-      const turn = job.turns[i];
-      const isBadTurn = badIndexSet.has(i);
-      const turnReasons = qaEval.perClipReasons?.[i] || [];
-      const perTurnQaReason = isBadTurn
-        ? turnReasons.length > 0
-          ? turnReasons.join("; ")
-          : !aligned.rows[i]?.found || qaSlicedClips[i].method === "missing_turn"
-            ? `turn_${i}_missing_in_alignment`
-            : aligned.rows[i]?.boundaryIssue || "clip_qa_failed"
-        : undefined;
-
-      perGlobalIndexClip.set(turn.index, {
-        pcm: leveledPcms[i],
-        detail: turnDetails[i],
-        qa: isBadTurn ? "failed" : "ok",
-        qaReason: perTurnQaReason,
-        speakerTrackStatus: trackStatus,
-      });
-    }
-
-    // Save whole-speaker track to separate Voice Lock cache ONLY when completely passed
-    if (!bypassCache && trackStatus === "ok") {
-      saveCachedVoiceLockSpeakerTrack({
-        v: 1,
-        pipelineVersion: VOICE_LOCK_PIPELINE_VERSION,
-        cacheKey: job.cacheKey,
-        voiceId: job.voiceId,
-        voiceType: job.voiceType,
-        identityVersion: job.identityVersion,
-        model: DUBBING_MODELS_CONFIG.ttsDubbingModel,
-        savedAt: new Date().toISOString(),
-        rawPcmBase64: rawPcm.toString("base64"),
-        clipsBase64: leveledPcms.map((p) => p.toString("base64")),
-        turnDetails,
-        acoustics: idQaRes.acoustics,
-        identityQa: idQaRes.identityQa,
-      });
-    }
-
-    speakerTracks.push({
-      speakerId: job.speakerId,
-      speakerName: sp.speakerName,
-      gender,
-      voiceType: job.voiceType,
-      voiceId: job.voiceId,
-      identityVersion: job.identityVersion,
-      cacheKey: job.cacheKey,
-      fromCache: false,
-      status: trackStatus,
-      failureReasons: trackFailureReasons,
-      warnings: qaEval.warnings || [],
-      badClipIndices: sortedBadIndices,
-      okTurns: job.turns.length - badIndexSet.size,
-      failedTurns: badIndexSet.size,
-      turnCount: job.turns.length,
-      partsSentCount: requestParts.length,
-      expectedSpeechSec: job.expectedSpeechSec,
-      estimatedTokens: job.estimatedTokens,
-      rawDurationSec,
-      ttsCallsUsed: spTtsCalls,
-      alignmentCallsUsed: spAlignCalls,
-      identityQaCallsUsed: spIdQaCalls,
-      ttsWallTimeMs: spTtsWallMs,
-      alignmentWallTimeMs: aligned.wallTimeMs,
-      identityQaWallTimeMs: idQaRes.wallTimeMs,
-      rawPcm,
-      rawWavBuffer,
-      sentStyles: sentStylesSummary,
-      turnDetails,
-      acoustics: idQaRes.acoustics,
-      identityQa: idQaRes.identityQa,
-    });
   }
 
   // 6. Restore ORIGINAL interleaved turn order & fit each turn to its timecode
@@ -1757,6 +2121,38 @@ export async function synthesizeDialogueInVoiceLockMode(
   for (let seq = 0; seq < turnsInOriginalOrder.length; seq++) {
     const turn = turnsInOriginalOrder[seq];
     const entry = perGlobalIndexClip.get(turn.index);
+
+    if (entry?.trackCrashed) {
+      finalTurns.push({
+        index: turn.index,
+        id: turn.id,
+        speakerId: turn.speakerId,
+        speakerName: turn.speakerName,
+        text: turn.text,
+        pcm: Buffer.alloc(0),
+        wavBase64: "",
+        durationSec: 0,
+        originalDurationSec: 0,
+        dubbedDurationSec: 0,
+        atempoApplied: 1,
+        rephraseAttempts: 0,
+        fitStepApplied: "failed",
+        syncStatus: "overflow",
+        slicingMethod: "speaker_track_error",
+        generationMode: "voice_lock",
+        lufsBefore: null,
+        lufsAfter: null,
+        sentStyle: entry.detail.sentStyle ?? "",
+        sentText: entry.detail.sentText ?? turn.text,
+        spokenText: "",
+        qa: "failed",
+        qaReason: entry.qaReason,
+        needsShorten: false,
+        subBlockIndex: 0,
+      });
+      continue;
+    }
+
     const clipPcm = entry?.pcm || Buffer.alloc(Math.round(0.35 * PCM_BYTES_PER_SEC), 0);
 
     const origStart = typeof turn.startSec === "number" ? turn.startSec : 0;
@@ -1869,4 +2265,24 @@ export async function synthesizeDialogueInVoiceLockMode(
     quotaRemaining: quota.remaining,
     quotaLimit: quota.limit,
   };
+}
+
+export async function synthesizeDialogueInVoiceLockMode(
+  ai: GoogleGenAI,
+  params: {
+    turns: BatchInputTurn[];
+    speakerMap: Map<string, ResolvedBatchSpeaker>;
+    strictTimeWindow: boolean;
+    useDeliveryEmotions?: boolean;
+    pronunciationDictionary?: ReadonlyArray<Partial<PronunciationDictionaryEntry>> | null;
+    bypassCache?: boolean;
+    /** Optional: regenerate ONLY this speaker's full track (1 TTS call) */
+    onlySpeakerId?: string;
+    onSpeakerProgress?: (progress: VoiceLockSpeakerProgress) => void;
+  }
+): Promise<VoiceLockExecutionResult> {
+  const plan = await validateVoiceLockPreflight(ai, params);
+  return executePreparedVoiceLockPlan(ai, plan, {
+    onSpeakerProgress: params.onSpeakerProgress,
+  });
 }

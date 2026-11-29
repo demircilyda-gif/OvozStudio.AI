@@ -78,6 +78,12 @@ import {
 import { planDialogueMacroBlocks, planDialogueSubBlocks } from '../utils/dialogueMacroBlocks';
 import { stitchDialogueTurnsClient, decodeBase64ToBytes } from '../utils/clientMasterStitcher';
 import {
+  validateReadyMasterWav,
+  validateVoiceLockSpeakerPair,
+  applyVoiceLockToggleToSpeakersAndTurns,
+  resolveVoicesForImportedScript,
+} from '../utils/voiceLockClientHelpers';
+import {
   saveDialogueSubBlockBatch,
   getDialogueSubBlocksByKeys,
   clearProjectSubBlocksFromDb,
@@ -478,19 +484,50 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     PronunciationDictionaryEntry[]
   >(() => DEFAULT_PRONUNCIATION_DICTIONARY.map((entry) => ({ ...entry })));
 
-  // Toggle «Voice Lock — один голос на всё видео»: auto-select Aziz M2 (male) & Veronika F1 (female)
+  // Background Voice Lock job state (persisted in draft so browser reload can resume polling/download)
+  const [activeVoiceLockJobId, setActiveVoiceLockJobId] = useState<string | null>(null);
+  const [voiceLockSpeakerProgress, setVoiceLockSpeakerProgress] = useState<
+    Array<{
+      speakerId: string;
+      speakerName: string;
+      gender: 'male' | 'female';
+      voiceId: string;
+      identityVersion: string;
+      stage: 'validating_voice' | 'tts' | 'aligning' | 'identity_qa' | 'done' | 'failed';
+      progress: number;
+      statusTextRu: string;
+      error?: string | null;
+      fromCache?: boolean;
+      turnsCount: number;
+      okTurns?: number;
+      failedTurns?: number;
+      ttsCallsUsed?: number;
+    }>
+  >([]);
+  const resumedVoiceLockJobRef = useRef<string | null>(null);
+
+  // Ready pre-rendered WAV master track state (0 TTS calls)
+  const [loadedReadyWavName, setLoadedReadyWavName] = useState<string | null>(null);
+  const [readyWavDurationWarning, setReadyWavDurationWarning] = useState<string | null>(null);
+  const readyWavInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Toggle «Voice Lock — один голос на всё видео»: updates HOST_1/HOST_2 AND all turns (voiceId, baseVoice, voiceType)
   const handleToggleVoiceLock = (enabled: boolean) => {
     setVoiceLockMode(enabled);
     if (enabled) {
-      if (speaker1Gender === 'male') {
-        setSpeaker1VoiceId(AZIZ_VOICE_LOCK_M2.id);
-      } else {
-        setSpeaker1VoiceId(VERONIKA_VOICE_LOCK_F1.id);
-      }
-      if (speaker2Gender === 'male') {
-        setSpeaker2VoiceId(AZIZ_VOICE_LOCK_M2.id);
-      } else {
-        setSpeaker2VoiceId(VERONIKA_VOICE_LOCK_F1.id);
+      const applied = applyVoiceLockToggleToSpeakersAndTurns({
+        enabled: true,
+        speaker1Gender,
+        speaker2Gender,
+        speaker1VoiceId,
+        speaker2VoiceId,
+        turns,
+      });
+      setSpeaker1VoiceId(applied.speaker1VoiceId);
+      setSpeaker2VoiceId(applied.speaker2VoiceId);
+      setTurns(applied.turns);
+      if (applied.sameGenderErrorRu) {
+        setDialogueNotice(`⚠️ ${applied.sameGenderErrorRu}`);
       }
     }
   };
@@ -927,6 +964,14 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         if (typeof loadedDraft.useDeliveryEmotions === 'boolean') {
           setUseDeliveryEmotions(loadedDraft.useDeliveryEmotions);
         }
+        if (typeof loadedDraft.voiceLockMode === 'boolean') {
+          setVoiceLockMode(loadedDraft.voiceLockMode);
+        }
+        if (typeof loadedDraft.activeVoiceLockJobId === 'string' && loadedDraft.activeVoiceLockJobId.trim()) {
+          setActiveVoiceLockJobId(loadedDraft.activeVoiceLockJobId.trim());
+        } else {
+          setActiveVoiceLockJobId(null);
+        }
         if (Array.isArray(loadedDraft.pronunciationDictionary)) {
           setPronunciationDictionary(
             normalizePronunciationDictionary(loadedDraft.pronunciationDictionary)
@@ -952,6 +997,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         setSpeaker2Name('Спикер 2 (М)');
         setSpeaker2BaseStyle(DEFAULT_BASE_STYLE_MALE);
         setUseDeliveryEmotions(true);
+        setVoiceLockMode(false);
+        setActiveVoiceLockJobId(null);
         setPronunciationDictionary(DEFAULT_PRONUNCIATION_DICTIONARY.map((e) => ({ ...e })));
         setProjectCacheId(`draft_${user.uid}`);
         setMasterAudioMode('time_aligned');
@@ -987,6 +1034,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         speaker2VoiceId,
         speaker2BaseStyle,
         useDeliveryEmotions,
+        voiceLockMode,
+        activeVoiceLockJobId,
         pronunciationDictionary,
         masterAudioMode,
         updatedAt: new Date().toISOString(),
@@ -1012,6 +1061,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     speaker2VoiceId,
     speaker2BaseStyle,
     useDeliveryEmotions,
+    voiceLockMode,
+    activeVoiceLockJobId,
     pronunciationDictionary,
     masterAudioMode,
   ]);
@@ -1652,6 +1703,13 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     setSpeaker1VoiceId(vId);
     const chosen = voices.find((v) => v.id === vId);
     if (chosen) {
+      const resolvedVoiceType =
+        chosen.voiceType ||
+        (chosen.isReplicatedVoice
+          ? 'replicated'
+          : isStoredPersistentVoiceId(chosen.voiceId || vId)
+          ? 'prompted'
+          : 'prebuilt');
       const isFemale =
         chosen.gender === 'female' ||
         chosen.baseVoice === 'Kore' ||
@@ -1659,7 +1717,11 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         chosen.baseVoice === 'Zephyr';
       if (isImportedScript) {
         setTurns((prev) =>
-          prev.map((t) => (t.speakerId === 'HOST_1' ? { ...t, voiceId: vId, baseVoice: chosen.baseVoice } : t))
+          prev.map((t) =>
+            t.speakerId === 'HOST_1'
+              ? { ...t, voiceId: chosen.voiceId || vId, baseVoice: chosen.baseVoice, voiceType: resolvedVoiceType }
+              : t
+          )
         );
         return;
       }
@@ -1682,7 +1744,17 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       if (newName) {
         setSpeaker1Name(newName);
         setTurns((prev) =>
-          prev.map((t) => (t.speakerId === 'HOST_1' ? { ...t, speakerName: newName, voiceId: vId, baseVoice: chosen.baseVoice } : t))
+          prev.map((t) =>
+            t.speakerId === 'HOST_1'
+              ? {
+                  ...t,
+                  speakerName: newName,
+                  voiceId: chosen.voiceId || vId,
+                  baseVoice: chosen.baseVoice,
+                  voiceType: resolvedVoiceType,
+                }
+              : t
+          )
         );
       }
     }
@@ -1693,6 +1765,13 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     if (!chosen) return;
 
     setSpeaker2VoiceId(vId);
+    const resolvedVoiceType =
+      chosen.voiceType ||
+      (chosen.isReplicatedVoice
+        ? 'replicated'
+        : isStoredPersistentVoiceId(chosen.voiceId || vId)
+        ? 'prompted'
+        : 'prebuilt');
     const isFemale =
       chosen.gender === 'female' ||
       chosen.baseVoice === 'Kore' ||
@@ -1706,7 +1785,11 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
     if (isImportedScript) {
       setTurns((prev) =>
-        prev.map((t) => (t.speakerId === 'HOST_2' ? { ...t, voiceId: vId, baseVoice: chosen.baseVoice } : t))
+        prev.map((t) =>
+          t.speakerId === 'HOST_2'
+            ? { ...t, voiceId: chosen.voiceId || vId, baseVoice: chosen.baseVoice, voiceType: resolvedVoiceType }
+            : t
+        )
       );
       return;
     }
@@ -1733,7 +1816,17 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     setSpeaker2Role(extractedRole);
 
     setTurns((prev) =>
-      prev.map((t) => (t.speakerId === 'HOST_2' ? { ...t, speakerName: extractedName, voiceId: vId, baseVoice: chosen.baseVoice } : t))
+      prev.map((t) =>
+        t.speakerId === 'HOST_2'
+          ? {
+              ...t,
+              speakerName: extractedName,
+              voiceId: chosen.voiceId || vId,
+              baseVoice: chosen.baseVoice,
+              voiceType: resolvedVoiceType,
+            }
+          : t
+      )
     );
   };
 
@@ -1899,18 +1992,24 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     const sp1 = result.speakers.find((s) => s.speakerId === 'HOST_1') || result.speakers[0];
     const sp2 = result.speakers.find((s) => s.speakerId === 'HOST_2') || result.speakers[1];
 
-    // Auto-assign built-in (non-cloned) voices matching each speaker's declared gender
-    const pickedVoice1 = sp1 ? pickBuiltInVoiceForGender(voices, sp1.gender) : undefined;
-    const pickedVoice2 = sp2
-      ? pickBuiltInVoiceForGender(voices, sp2.gender, pickedVoice1 ? [pickedVoice1.id] : [])
-      : undefined;
+    // If Voice Lock is ON, keep persistent M2/F1 voices (never overwrite with built-in voices).
+    // If Voice Lock is OFF, auto-assign built-in voices matching each speaker's declared gender.
+    const resolvedImport = resolveVoicesForImportedScript({
+      voiceLockMode,
+      sp1Gender: sp1?.gender,
+      sp2Gender: sp2?.gender,
+      currentSpeaker1VoiceId: speaker1VoiceId,
+      currentSpeaker2VoiceId: speaker2VoiceId,
+      turns: result.turns,
+      pickBuiltInVoice: (gender, excludeIds) => pickBuiltInVoiceForGender(voices, gender, excludeIds),
+    });
 
     if (sp1) {
       setSpeaker1Name(sp1.name);
       setSpeaker1Gender(sp1.gender);
       setSpeaker1BaseStyle(sp1.baseStyle || getDefaultBaseStyleForGender(sp1.gender));
-      if (pickedVoice1) {
-        setSpeaker1VoiceId(pickedVoice1.id);
+      if (typeof resolvedImport.speaker1VoiceId === 'string') {
+        setSpeaker1VoiceId(resolvedImport.speaker1VoiceId);
       }
     }
     if (sp2) {
@@ -1918,8 +2017,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       setSpeaker2Gender(sp2.gender);
       setSpeaker2BaseStyle(sp2.baseStyle || getDefaultBaseStyleForGender(sp2.gender));
       setSpeaker2GenderFilter('all');
-      if (pickedVoice2) {
-        setSpeaker2VoiceId(pickedVoice2.id);
+      if (typeof resolvedImport.speaker2VoiceId === 'string') {
+        setSpeaker2VoiceId(resolvedImport.speaker2VoiceId);
       }
     }
     if (typeof result.useDeliveryEmotions === 'boolean') {
@@ -1929,17 +2028,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       setPronunciationDictionary(normalizePronunciationDictionary(result.pronunciationDictionary));
     }
 
-    const turnsWithBuiltInVoices = result.turns.map((t) => {
-      if (t.speakerId === 'HOST_1' && pickedVoice1) {
-        return { ...t, voiceId: pickedVoice1.id, baseVoice: pickedVoice1.baseVoice };
-      }
-      if (t.speakerId === 'HOST_2' && pickedVoice2) {
-        return { ...t, voiceId: pickedVoice2.id, baseVoice: pickedVoice2.baseVoice };
-      }
-      return t;
-    });
-
-    setTurns(turnsWithBuiltInVoices);
+    setTurns(resolvedImport.turns);
     setNoSpeechIntervals(result.noSpeechIntervals);
     setTotalVideoDurationSec((prev) =>
       uploadedVideoFileId ? Math.max(prev, result.totalDurationSec) : result.totalDurationSec
@@ -1947,6 +2036,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     setMasterAudioMode('time_aligned');
     setExtraSpeakers([]);
     setMasterAudioBase64(null);
+    setLoadedReadyWavName(null);
+    setReadyWavDurationWarning(null);
     setSynthesizedTurns([]);
     setSrtSubtitles('');
     setQuotaPausedInfo(null);
@@ -1960,21 +2051,28 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     }
 
     const assignedSummary = [
-      sp1 && pickedVoice1 ? `${sp1.name} → ${pickedVoice1.name}` : null,
-      sp2 && pickedVoice2 ? `${sp2.name} → ${pickedVoice2.name}` : null,
+      sp1 && resolvedImport.speaker1VoiceLabel ? `${sp1.name} → ${resolvedImport.speaker1VoiceLabel}` : null,
+      sp2 && resolvedImport.speaker2VoiceLabel ? `${sp2.name} → ${resolvedImport.speaker2VoiceLabel}` : null,
     ]
       .filter(Boolean)
       .join(', ');
 
     setImportErrors([]);
     setShowImportModal(false);
-    setDialogueNotice(
-      `✅ Импортирован готовый сценарий (${result.turns.length} реплик${
-        result.noSpeechIntervals.length > 0
-          ? `, ${result.noSpeechIntervals.length} вставок «Без слов»`
-          : ''
-      }). Назначены встроенные голоса: ${assignedSummary || 'проверьте Шаг 02'}. Загрузка видео не перезапишет таблицу.`
-    );
+
+    if (resolvedImport.sameGenderErrorRu) {
+      setDialogueNotice(
+        `✅ Импортирован сценарий (${result.turns.length} реплик), но для Voice Lock: ⚠️ ${resolvedImport.sameGenderErrorRu}`
+      );
+    } else {
+      setDialogueNotice(
+        `✅ Импортирован готовый сценарий (${result.turns.length} реплик${
+          result.noSpeechIntervals.length > 0
+            ? `, ${result.noSpeechIntervals.length} вставок «Без слов»`
+            : ''
+        }). ${voiceLockMode ? 'Сохранены постоянные голоса Voice Lock' : 'Назначены встроенные голоса'}: ${assignedSummary || 'проверьте Шаг 02'}. Загрузка видео не перезапишет таблицу.`
+      );
+    }
   };
 
   // Pure client-side Script Export (.json / .csv) including manual edits & syncStatus, strictly without audio
@@ -2540,7 +2638,346 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     }
   };
 
-  // Voice Lock: Regenerate the ENTIRE speaker track (1 continuous TTS call) & re-stitch with the other speaker's track
+  // Chunked Uint8Array -> Base64 encoder safe for 55–75 MB WAV files
+  const encodeUint8ArrayToBase64 = (bytes: Uint8Array): string => {
+    const CHUNK = 0x8000;
+    const parts: string[] = [];
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      parts.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + CHUNK, bytes.length))));
+    }
+    return btoa(parts.join(''));
+  };
+
+  // Load pre-rendered ready WAV master track (24 kHz mono 16-bit PCM) directly into Step 04 with 0 TTS calls
+  const handleLoadReadyWavFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const effectiveVideoDurationSec = Math.max(
+        Number(totalVideoDurationSec) || 0,
+        ...turns.map((t: any) => Number(t.endSec) || 0),
+        ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
+      );
+
+      const validation = validateReadyMasterWav(
+        bytes,
+        effectiveVideoDurationSec > 0 ? effectiveVideoDurationSec : undefined
+      );
+
+      if (!validation.ok) {
+        setDialogueNotice(`❌ ${validation.errorRu}`);
+        return;
+      }
+
+      const b64 = encodeUint8ArrayToBase64(bytes);
+      setMasterAudioBase64(b64);
+      setTotalDuration(validation.durationSec || 0);
+      setLoadedReadyWavName(file.name);
+      setReadyWavDurationWarning(validation.durationMismatchWarning || null);
+      setIsPlaying(false);
+      setActiveTurnIndex(-1);
+
+      if (validation.durationMismatchWarning) {
+        setDialogueNotice(
+          `✅ Готовая дорожка WAV «${file.name}» загружена (0 вызовов TTS). ${validation.durationMismatchWarning}`
+        );
+      } else {
+        setDialogueNotice(
+          `✅ Готовая дорожка WAV «${file.name}» (${(validation.durationSec || 0).toFixed(2)} с, 24 кГц mono 16-bit) загружена для сборки MP4 (0 вызовов TTS).`
+        );
+      }
+    } catch (err: any) {
+      setDialogueNotice(`Ошибка чтения WAV-файла: ${err?.message || 'неизвестная ошибка'}`);
+    }
+  };
+
+  // Background Voice Lock Job: poll GET /status/:jobId -> download <= 8 MB clip chunks -> stitch locally in browser
+  const pollAndDownloadVoiceLockJob = async (
+    jobId: string,
+    opts: {
+      baseTurns: DialogueTurn[];
+      effectiveVideoDurationSec: number;
+      effectiveMode: 'time_aligned' | 'continuous';
+      regenerateSpeakerId?: string;
+      isResume?: boolean;
+      signal?: AbortSignal;
+    }
+  ) => {
+    const {
+      baseTurns,
+      effectiveVideoDurationSec,
+      effectiveMode,
+      regenerateSpeakerId,
+      isResume = false,
+      signal,
+    } = opts;
+
+    let finalStatus: any = null;
+
+    while (true) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Озвучка отменена пользователем');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      const stRes = await authFetch(`/api/podcast/voice-lock/status/${encodeURIComponent(jobId)}`, {
+        method: 'GET',
+        signal,
+      });
+      const stData = await stRes.json().catch(() => ({}));
+      if (stRes.status === 404) {
+        setActiveVoiceLockJobId(null);
+        throw new Error(stData.error || 'Задача Voice Lock не найдена или устарела.');
+      }
+      if (!stRes.ok) {
+        throw new Error(stData.error || `Ошибка проверки статуса Voice Lock (${stRes.status})`);
+      }
+
+      if (typeof stData?.quotaRemaining === 'number' && typeof stData?.quotaLimit === 'number') {
+        setTtsQuota({
+          used: Math.max(0, stData.quotaLimit - stData.quotaRemaining),
+          limit: stData.quotaLimit,
+          remaining: stData.quotaRemaining,
+          resetHintRu: 'после 13:00 по Ташкенту',
+        });
+      }
+
+      if (Array.isArray(stData.speakerProgress)) {
+        setVoiceLockSpeakerProgress(stData.speakerProgress);
+      }
+
+      const spSummaryText = Array.isArray(stData.speakerProgress)
+        ? stData.speakerProgress
+            .map((p: any) => `${p.speakerName}: ${p.statusTextRu}`)
+            .join(' · ')
+        : 'Выполняется фоновая озвучка Voice Lock…';
+
+      setBatchProgress({
+        currentBatch: 1,
+        totalBatches: 1,
+        completedTurns: stData.status === 'done' ? Number(stData.totalTurns) || baseTurns.length : 0,
+        totalTurns: Number(stData.totalTurns) || baseTurns.length,
+        percent: Math.max(10, Math.min(95, Number(stData.progress) || 15)),
+        statusText: `${isResume ? '🔄 Восстановлена задача Voice Lock · ' : '🔒 Voice Lock · '}${spSummaryText}`,
+      });
+
+      if (stData.status === 'done' || stData.status === 'failed') {
+        finalStatus = stData;
+        break;
+      }
+
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+
+    const tracks = Array.isArray(finalStatus?.speakerTracks) ? finalStatus.speakerTracks : [];
+    if (tracks.length > 0) {
+      if (regenerateSpeakerId) {
+        setVoiceLockSpeakerReports((prev) => {
+          const byId = new Map(prev.map((r) => [r.speakerId, r]));
+          for (const tr of tracks) {
+            if (tr?.speakerId) byId.set(tr.speakerId, tr);
+          }
+          return Array.from(byId.values());
+        });
+      } else {
+        setVoiceLockSpeakerReports(tracks);
+      }
+    }
+
+    if (finalStatus.status === 'failed') {
+      setActiveVoiceLockJobId(null);
+      throw new Error(finalStatus.error || 'Задача Voice Lock завершилась с ошибкой.');
+    }
+
+    // Download clips in bounded <= 8 MB HTTP chunks (7.5 MB budget per request)
+    const downloadedTurns: DialogueTurn[] = [];
+    let offset = 0;
+    let chunkNum = 0;
+    while (true) {
+      if (signal?.aborted) {
+        const abortErr = new Error('Загрузка клипов отменена пользователем');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      chunkNum++;
+      setBatchProgress({
+        currentBatch: chunkNum,
+        totalBatches: Math.max(chunkNum, 1),
+        completedTurns: downloadedTurns.length,
+        totalTurns: Number(finalStatus.totalTurns) || baseTurns.length,
+        percent: 96,
+        statusText: `⬇️ Загрузка клипов Voice Lock порциями (порция #${chunkNum}, получено ${downloadedTurns.length}/${finalStatus.totalTurns || baseTurns.length})…`,
+      });
+
+      const clipRes = await authFetch(
+        `/api/podcast/voice-lock/clips/${encodeURIComponent(jobId)}?offset=${offset}&maxBytes=7500000`,
+        { method: 'GET', signal }
+      );
+      const clipData = await clipRes.json().catch(() => ({}));
+      if (!clipRes.ok) {
+        throw new Error(clipData.error || `Ошибка загрузки клипов Voice Lock (${clipRes.status})`);
+      }
+
+      const batch: DialogueTurn[] = Array.isArray(clipData.turns) ? clipData.turns : [];
+      downloadedTurns.push(...batch);
+
+      if (!clipData.hasMore || typeof clipData.nextOffset !== 'number' || clipData.nextOffset <= offset) {
+        break;
+      }
+      offset = clipData.nextOffset;
+    }
+
+    const effectiveRegenId = regenerateSpeakerId || finalStatus.regenerateSpeakerId;
+    const returnedById = new Map<string, DialogueTurn>();
+    for (const rt of downloadedTurns) {
+      if (rt?.id) returnedById.set(rt.id, rt);
+    }
+
+    let mergedTurns: DialogueTurn[];
+    if (effectiveRegenId) {
+      const existingById = new Map<string, DialogueTurn>();
+      for (const st of synthesizedTurns) {
+        if (st?.id) existingById.set(st.id, st);
+      }
+      mergedTurns = baseTurns.map((t) => {
+        if ((t.speakerId || 'HOST_1') === effectiveRegenId) {
+          const updated = returnedById.get(t.id);
+          return updated ? { ...t, ...updated } : t;
+        }
+        const prev = existingById.get(t.id);
+        return prev ? { ...t, ...prev } : t;
+      });
+    } else if (baseTurns.length > 0) {
+      mergedTurns = baseTurns.map((t, i) => {
+        const matched = returnedById.get(t.id) || downloadedTurns[i];
+        return matched ? { ...t, ...matched } : t;
+      });
+    } else {
+      mergedTurns = downloadedTurns;
+    }
+
+    // Stitch master WAV locally in browser with exact video duration (0 MB server master payload!)
+    const stitchable = mergedTurns.filter((t) => Boolean(t.audioBase64));
+    const stitchVideoDuration = Math.max(
+      effectiveVideoDurationSec,
+      Number(finalStatus.totalVideoDurationSec) || 0
+    );
+
+    if (stitchable.length > 0) {
+      setBatchProgress({
+        currentBatch: 1,
+        totalBatches: 1,
+        completedTurns: mergedTurns.length,
+        totalTurns: mergedTurns.length,
+        percent: 99,
+        statusText: '🎛️ Локальная сборка мастер-дорожки WAV в браузере…',
+      });
+      await new Promise((r) => setTimeout(r, 0));
+
+      const stitchData = stitchDialogueTurnsClient({
+        turns: mergedTurns,
+        masterAudioMode: effectiveMode,
+        totalVideoDurationSec: stitchVideoDuration,
+      });
+      setMasterAudioBase64(stitchData.masterAudioBase64);
+      setTotalDuration(stitchData.totalDurationSeconds || 0);
+      setSynthesizedTurns(stitchData.turns);
+      if (stitchData.srtSubtitles) setSrtSubtitles(stitchData.srtSubtitles);
+      setLoadedReadyWavName(null);
+      setReadyWavDurationWarning(null);
+    } else {
+      setSynthesizedTurns(mergedTurns);
+    }
+
+    setTurns((prev) =>
+      prev.map((pt, i) => {
+        if (effectiveRegenId && (pt.speakerId || 'HOST_1') !== effectiveRegenId) return pt;
+        const matched = returnedById.get(pt.id) || (!effectiveRegenId ? downloadedTurns[i] : undefined);
+        return matched
+          ? {
+              ...pt,
+              voiceId: matched.voiceId ?? pt.voiceId,
+              voiceType: matched.voiceType ?? pt.voiceType,
+              baseVoice: matched.baseVoice ?? pt.baseVoice,
+              originalDurationSec: matched.originalDurationSec ?? pt.originalDurationSec,
+              dubbedDurationSec: matched.dubbedDurationSec ?? pt.dubbedDurationSec,
+              syncStatus: matched.syncStatus ?? pt.syncStatus,
+              qa: matched.qa ?? pt.qa,
+              qaReason: matched.qaReason,
+              slicingMethod: matched.slicingMethod ?? pt.slicingMethod,
+              shiftedStartBySec: matched.shiftedStartBySec ?? pt.shiftedStartBySec,
+              needsShorten: matched.needsShorten ?? pt.needsShorten,
+              generationMode: matched.generationMode ?? 'voice_lock',
+              lufsBefore: matched.lufsBefore ?? pt.lufsBefore,
+              lufsAfter: matched.lufsAfter ?? pt.lufsAfter,
+            }
+          : pt;
+      })
+    );
+
+    setIsPlaying(false);
+    setActiveTurnIndex(-1);
+    // Job successfully downloaded & stitched -> clear saved jobId
+    setActiveVoiceLockJobId(null);
+
+    return { finalStatus, downloadedTurns, tracks };
+  };
+
+  // Auto-resume an unfinished Voice Lock background job after page reload
+  useEffect(() => {
+    if (isHydratingUserRef.current || !user?.uid || !activeVoiceLockJobId) return;
+    if (isSynthesizing || regeneratingSpeakerId) return;
+    if (resumedVoiceLockJobRef.current === activeVoiceLockJobId) return;
+
+    resumedVoiceLockJobRef.current = activeVoiceLockJobId;
+    const jobIdToResume = activeVoiceLockJobId;
+
+    const resumeAsync = async () => {
+      setIsSynthesizing(true);
+      try {
+        const effDur = Math.max(
+          Number(totalVideoDurationSec) || 0,
+          ...turns.map((t: any) => Number(t.endSec) || 0),
+          ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
+        );
+        const { finalStatus, downloadedTurns, tracks } = await pollAndDownloadVoiceLockJob(
+          jobIdToResume,
+          {
+            baseTurns: turns,
+            effectiveVideoDurationSec: effDur,
+            effectiveMode: 'time_aligned',
+            isResume: true,
+          }
+        );
+        const failedTracks = tracks.filter((tr: any) => tr.status === 'failed');
+        if (failedTracks.length > 0) {
+          setDialogueNotice(
+            `⚠ Задача Voice Lock восстановлена: часть треков сохранена, но есть ошибки (${failedTracks.map((t: any) => `${t.speakerName}: ${t.error || 'ошибка'}`).join('; ')}).`
+          );
+        } else {
+          setDialogueNotice(
+            `✅ Задача Voice Lock восстановлена после перезагрузки: скачано ${downloadedTurns.length} клипов (TTS: ${finalStatus.ttsCallsUsed ?? 0}) и собрана мастер-дорожка.`
+          );
+        }
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          setDialogueNotice(`Задача Voice Lock: ${err?.message || 'не удалось восстановить'}`);
+        }
+      } finally {
+        setIsSynthesizing(false);
+        setBatchProgress(null);
+      }
+    };
+
+    void resumeAsync();
+  }, [activeVoiceLockJobId, user?.uid]);
+
+  // Voice Lock: Regenerate the ENTIRE speaker track (1 continuous TTS call via background job) & re-stitch locally
   const handleRegenerateVoiceLockSpeaker = async (targetSpeakerId: string) => {
     if (
       !requireAuth(
@@ -2553,6 +2990,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
     const targetSpeakerLabel = targetSpeakerId === 'HOST_2' ? speaker2Name : speaker1Name;
     setRegeneratingSpeakerId(targetSpeakerId);
+    setVoiceLockSpeakerProgress([]);
     setDialogueNotice(
       `🔒 Voice Lock: перегенерация всего трека ведущего «${targetSpeakerLabel}» (1 запрос TTS)...`
     );
@@ -2563,13 +3001,13 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         ...turns.map((t: any) => Number(t.endSec) || 0),
         ...noSpeechIntervals.map((n: any) => Number(n.endSec) || 0)
       );
-      const effectiveMode =
+      const effectiveMode: 'time_aligned' | 'continuous' =
         studioSourceMode === 'verbatim' || turns.some((t) => typeof t.startSec === 'number')
           ? 'time_aligned'
           : masterAudioMode;
 
       const host1VoicePayload = {
-        voiceId: speaker1Profile?.voiceId || speaker1Profile?.id || 'aziza',
+        voiceId: speaker1VoiceId ? speaker1Profile?.voiceId || speaker1Profile?.id || speaker1VoiceId : '',
         voiceType: speaker1Profile?.voiceType,
         identityVersion: speaker1Profile?.identityVersion,
         name: speaker1Name,
@@ -2580,7 +3018,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         tempo: speaker1Tempo,
       };
       const host2VoicePayload = {
-        voiceId: speaker2Profile?.voiceId || speaker2Profile?.id || 'voice_17raj9ewke3g',
+        voiceId: speaker2VoiceId ? speaker2Profile?.voiceId || speaker2Profile?.id || speaker2VoiceId : '',
         voiceType: speaker2Profile?.voiceType,
         identityVersion: speaker2Profile?.identityVersion,
         name: speaker2Name,
@@ -2610,11 +3048,10 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         };
       });
 
-      const res = await authFetch('/api/podcast/synthesize-dialogue', {
+      const startRes = await authFetch('/api/podcast/voice-lock/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          voiceLockMode: 'full_speaker_tracks',
           regenerateSpeakerId: targetSpeakerId,
           bypassCache: true,
           turns: enrichedTurns,
@@ -2627,82 +3064,25 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
           pronunciationDictionary,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Ошибка перегенерации трека Voice Lock');
+      const startData = await startRes.json().catch(() => ({}));
+      if (!startRes.ok || !startData.jobId) {
+        throw new Error(startData.error || 'Ошибка запуска перегенерации трека Voice Lock');
       }
 
-      const returnedById = new Map<string, DialogueTurn>();
-      for (const rt of Array.isArray(data.turns) ? data.turns : []) {
-        if (rt?.id) returnedById.set(rt.id, rt);
+      resumedVoiceLockJobRef.current = startData.jobId;
+      setActiveVoiceLockJobId(startData.jobId);
+      if (Array.isArray(startData.speakerProgress)) {
+        setVoiceLockSpeakerProgress(startData.speakerProgress);
       }
 
-      const existingById = new Map<string, DialogueTurn>();
-      for (const st of synthesizedTurns) {
-        if (st?.id) existingById.set(st.id, st);
-      }
-
-      // Merge: replace ONLY targetSpeakerId's turns; keep the other speaker's already-generated turns intact
-      const mergedTurns: DialogueTurn[] = enrichedTurns.map((t) => {
-        if ((t.speakerId || 'HOST_1') === targetSpeakerId) {
-          const updated = returnedById.get(t.id);
-          return updated ? { ...t, ...updated } : t;
-        }
-        const prev = existingById.get(t.id);
-        return prev ? { ...t, ...prev } : t;
+      const { tracks } = await pollAndDownloadVoiceLockJob(startData.jobId, {
+        baseTurns: enrichedTurns,
+        effectiveVideoDurationSec,
+        effectiveMode,
+        regenerateSpeakerId: targetSpeakerId,
       });
 
-      const stitchable = mergedTurns.filter((t) => Boolean(t.audioBase64));
-      if (stitchable.length > 0) {
-        const stitchData = stitchDialogueTurnsClient({
-          turns: mergedTurns,
-          masterAudioMode: effectiveMode,
-          totalVideoDurationSec: effectiveVideoDurationSec,
-        });
-        setMasterAudioBase64(stitchData.masterAudioBase64);
-        setTotalDuration(stitchData.totalDurationSeconds || 0);
-        setSynthesizedTurns(stitchData.turns);
-        if (stitchData.srtSubtitles) setSrtSubtitles(stitchData.srtSubtitles);
-      } else {
-        setSynthesizedTurns(mergedTurns);
-      }
-
-      setTurns((prev) =>
-        prev.map((pt) => {
-          if ((pt.speakerId || 'HOST_1') !== targetSpeakerId) return pt;
-          const updated = returnedById.get(pt.id);
-          return updated
-            ? {
-                ...pt,
-                originalDurationSec: updated.originalDurationSec ?? pt.originalDurationSec,
-                dubbedDurationSec: updated.dubbedDurationSec ?? pt.dubbedDurationSec,
-                syncStatus: updated.syncStatus ?? pt.syncStatus,
-                qa: updated.qa ?? pt.qa,
-                qaReason: updated.qaReason,
-                slicingMethod: updated.slicingMethod ?? pt.slicingMethod,
-                shiftedStartBySec: updated.shiftedStartBySec ?? pt.shiftedStartBySec,
-                needsShorten: updated.needsShorten ?? pt.needsShorten,
-                generationMode: updated.generationMode ?? 'voice_lock',
-                lufsBefore: updated.lufsBefore ?? pt.lufsBefore,
-                lufsAfter: updated.lufsAfter ?? pt.lufsAfter,
-              }
-            : pt;
-        })
-      );
-
-      if (Array.isArray(data.speakerTracks)) {
-        setVoiceLockSpeakerReports((prev) => {
-          const byId = new Map(prev.map((r) => [r.speakerId, r]));
-          for (const tr of data.speakerTracks) {
-            if (tr?.speakerId) byId.set(tr.speakerId, tr);
-          }
-          return Array.from(byId.values());
-        });
-      }
-
-      const track = Array.isArray(data.speakerTracks)
-        ? data.speakerTracks.find((tr: any) => tr.speakerId === targetSpeakerId)
-        : null;
+      const track = tracks.find((tr: any) => tr.speakerId === targetSpeakerId) || null;
       if (track && (track.status === 'failed' || (track.identityQa && !track.identityQa.passed))) {
         setDialogueNotice(
           `⚠ Voice Lock: трек «${targetSpeakerLabel}» не прошёл проверку (${track.error || track.identityQa?.explanationRu || 'см. отчёт Voice Lock'}). Автоповтор не выполнялся.`
@@ -2716,6 +3096,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       setDialogueNotice(`Ошибка перегенерации трека Voice Lock: ${e.message}`);
     } finally {
       setRegeneratingSpeakerId(null);
+      setBatchProgress(null);
     }
   };
 
@@ -3132,7 +3513,13 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     setIsMuxingVideo(true);
     setDialogueNotice('Подготовка мастер-аудио к загрузке частями для сборки MP4...');
     try {
-      const speechIntervals = (synthesizedTurns.length > 0 ? synthesizedTurns : turns)
+      const duckingSourceTurns =
+        loadedReadyWavName && turns.length > 0
+          ? turns
+          : synthesizedTurns.length > 0
+          ? synthesizedTurns
+          : turns;
+      const speechIntervals = duckingSourceTurns
         .filter((t) => typeof t.startSec === 'number' && typeof t.endSec === 'number')
         .map((t) => ({
           startSec: Number(t.startSec),
@@ -3737,30 +4124,51 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     });
 
     // VOICE LOCK MODE ("full_speaker_tracks"):
-    // Sends ONE request with all turns; backend runs exactly 1 continuous TTS call per speaker (2 total),
-    // never mixes with sub-block cache, never splits into sub-blocks, never auto-retries on QA drift.
+    // Cloud Run-safe background job: POST /start (< 2s) -> poll GET /status/:jobId ->
+    // download clips in <= 8 MB chunks via GET /clips/:jobId -> stitch master WAV locally in browser.
     if (voiceLockMode) {
+      const vlSp1VoiceId = speaker1VoiceId
+        ? speaker1Profile?.voiceId || speaker1Profile?.id || speaker1VoiceId
+        : '';
+      const vlSp2VoiceId = speaker2VoiceId
+        ? speaker2Profile?.voiceId || speaker2Profile?.id || speaker2VoiceId
+        : '';
+
+      const pairCheck = validateVoiceLockSpeakerPair([
+        { speakerId: 'HOST_1', speakerName: speaker1Name, gender: speaker1Gender, voiceId: vlSp1VoiceId },
+        { speakerId: 'HOST_2', speakerName: speaker2Name, gender: speaker2Gender, voiceId: vlSp2VoiceId },
+      ]);
+      if (!pairCheck.ok) {
+        setDialogueNotice(`⚠️ ${pairCheck.errorRu}`);
+        setIsSynthesizing(false);
+        setBatchProgress(null);
+        return;
+      }
+
       setVoiceLockSpeakerReports([]);
+      setVoiceLockSpeakerProgress([]);
       setBatchProgress({
         currentBatch: 1,
         totalBatches: 1,
         completedTurns: 0,
         totalTurns: enrichedTurns.length,
-        percent: 15,
+        percent: 5,
         statusText: forceFreshNoCache
-          ? '🔒 Voice Lock (без кэша): 2 запроса TTS (один непрерывный трек на каждого ведущего)...'
-          : '🔒 Voice Lock: 2 запроса TTS (один непрерывный трек на каждого ведущего)...',
+          ? '🔒 Voice Lock (без кэша): проверка голосов и запуск фоновой задачи...'
+          : '🔒 Voice Lock: проверка голосов и запуск фоновой задачи...',
       });
       try {
-        const res = await authFetch('/api/podcast/synthesize-dialogue', {
+        const vlHost1Payload = { ...host1VoicePayload, voiceId: vlSp1VoiceId };
+        const vlHost2Payload = { ...host2VoicePayload, voiceId: vlSp2VoiceId };
+
+        const startRes = await authFetch('/api/podcast/voice-lock/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: abortControllerRef.current?.signal,
           body: JSON.stringify({
-            voiceLockMode: 'full_speaker_tracks',
             turns: enrichedTurns,
-            host1Voice: host1VoicePayload,
-            host2Voice: host2VoicePayload,
+            host1Voice: vlHost1Payload,
+            host2Voice: vlHost2Payload,
             extraSpeakers,
             masterAudioMode: effectiveMode,
             totalVideoDurationSec: effectiveVideoDurationSec,
@@ -3769,64 +4177,47 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
             bypassCache: forceFreshNoCache,
           }),
         });
-        const data = await res.json();
-        if (typeof data?.quotaRemaining === 'number' && typeof data?.quotaLimit === 'number') {
-          setTtsQuota({
-            used: Math.max(0, data.quotaLimit - data.quotaRemaining),
-            limit: data.quotaLimit,
-            remaining: data.quotaRemaining,
-            resetHintRu: 'после 13:00 по Ташкенту',
-          });
-        }
-        if (!res.ok) {
-          throw new Error(data.error || `Ошибка Voice Lock (${res.status})`);
+        const startData = await startRes.json().catch(() => ({}));
+        if (!startRes.ok || !startData.jobId) {
+          throw new Error(startData.error || `Ошибка запуска Voice Lock (${startRes.status})`);
         }
 
-        const returnedTurns: DialogueTurn[] = Array.isArray(data.turns) ? data.turns : [];
-        const tracks = Array.isArray(data.speakerTracks) ? data.speakerTracks : [];
-        setVoiceLockSpeakerReports(tracks);
-
-        if (data.masterAudioBase64) {
-          setMasterAudioBase64(data.masterAudioBase64);
-          setTotalDuration(data.totalDurationSeconds || 0);
+        resumedVoiceLockJobRef.current = startData.jobId;
+        setActiveVoiceLockJobId(startData.jobId);
+        if (Array.isArray(startData.speakerProgress)) {
+          setVoiceLockSpeakerProgress(startData.speakerProgress);
         }
-        setSynthesizedTurns(returnedTurns);
-        setTurns((prev) =>
-          prev.map((pt, i) => {
-            const matched = returnedTurns.find((ft) => ft.id === pt.id) || returnedTurns[i];
-            return matched
-              ? {
-                  ...pt,
-                  originalDurationSec: matched.originalDurationSec,
-                  dubbedDurationSec: matched.dubbedDurationSec,
-                  syncStatus: matched.syncStatus,
-                  qa: matched.qa ?? pt.qa,
-                  qaReason: matched.qaReason,
-                  slicingMethod: matched.slicingMethod ?? pt.slicingMethod,
-                  shiftedStartBySec: matched.shiftedStartBySec ?? pt.shiftedStartBySec,
-                  needsShorten: matched.needsShorten ?? pt.needsShorten,
-                  generationMode: matched.generationMode ?? 'voice_lock',
-                  lufsBefore: matched.lufsBefore ?? pt.lufsBefore,
-                  lufsAfter: matched.lufsAfter ?? pt.lufsAfter,
-                }
-              : pt;
-          })
+
+        const { finalStatus, downloadedTurns, tracks } = await pollAndDownloadVoiceLockJob(
+          startData.jobId,
+          {
+            baseTurns: enrichedTurns,
+            effectiveVideoDurationSec,
+            effectiveMode,
+            signal: abortControllerRef.current?.signal,
+          }
         );
-        if (data.srtSubtitles) setSrtSubtitles(data.srtSubtitles);
-        setIsPlaying(false);
-        setActiveTurnIndex(-1);
 
         const failedTracks = tracks.filter((tr: any) => tr.status === 'failed');
         const failedQaTracks = tracks.filter(
           (tr: any) => tr.identityQa && !tr.identityQa.passed
         );
-        if (!data.overallSuccess || failedTracks.length > 0 || failedQaTracks.length > 0) {
+        if (!finalStatus.overallSuccess || failedTracks.length > 0 || failedQaTracks.length > 0) {
+          const okNames = tracks
+            .filter((tr: any) => tr.status === 'ok')
+            .map((tr: any) => tr.speakerName)
+            .join(', ');
+          const failDetails = failedTracks
+            .map((tr: any) => `${tr.speakerName}: ${tr.error || 'ошибка'}`)
+            .join('; ');
           setDialogueNotice(
-            `⚠ Voice Lock завершён с ошибками (TTS вызовов: ${data.ttsCallsUsed ?? 0}). Проблемных треков: ${failedTracks.length}, Identity QA не пройден: ${failedQaTracks.length}. Автоповтор не запускался — см. отчёт ниже.`
+            `⚠ Voice Lock завершён частично (TTS вызовов: ${finalStatus.ttsCallsUsed ?? 0}).${
+              okNames ? ` Сохранён трек: ${okNames}.` : ''
+            }${failDetails ? ` Ошибки: ${failDetails}.` : ''} Автоповтор не запускался.`
           );
         } else {
           setDialogueNotice(
-            `✅ Voice Lock завершён: ${returnedTurns.length} реплик, TTS вызовов: ${data.ttsCallsUsed ?? 0}, Identity QA пройден для обоих ведущих.`
+            `✅ Voice Lock завершён: ${downloadedTurns.length} реплик, TTS вызовов: ${finalStatus.ttsCallsUsed ?? 0}, Identity QA пройден для обоих ведущих.`
           );
         }
       } catch (e: any) {
@@ -6375,6 +6766,30 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
               <span className="h-[1px] flex-1 bg-[rgba(22,21,17,0.14)]" />
             </div>
 
+            <input
+              ref={readyWavInputRef}
+              type="file"
+              accept=".wav,audio/wav"
+              onChange={handleLoadReadyWavFile}
+              className="hidden"
+            />
+
+            {readyWavDurationWarning && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>{readyWavDurationWarning}</span>
+              </div>
+            )}
+
+            {loadedReadyWavName && masterAudioBase64 && (
+              <div className="px-3 py-2 rounded-xl bg-[rgba(14,124,134,0.08)] border border-[rgba(14,124,134,0.25)] text-[11px] text-[#0A5A62] flex items-center justify-between gap-2">
+                <span className="truncate font-medium">
+                  🎵 Готовая дорожка WAV: <strong>{loadedReadyWavName}</strong> (0 TTS)
+                </span>
+                <span className="font-mono shrink-0">{totalDuration}s</span>
+              </div>
+            )}
+
             {masterAudioBase64 ? (
               <div className="space-y-4">
                 <audio
@@ -6522,6 +6937,18 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                     <span>🎵 Скачать Аудиодорожку WAV (По таймкодам)</span>
                   </button>
 
+                  {/* 2b. Load ready WAV master track (24 kHz mono 16-bit, 0 TTS calls) */}
+                  <button
+                    type="button"
+                    onClick={() => readyWavInputRef.current?.click()}
+                    disabled={isSynthesizing || isMuxingVideo}
+                    className="btn-pill btn-ghost w-full py-2.5 flex items-center justify-center gap-2 text-xs font-semibold border border-[rgba(14,124,134,0.3)] text-[#0A5A62] hover:bg-[rgba(14,124,134,0.06)] cursor-pointer disabled:opacity-50"
+                    title="Загрузить готовую мастер-дорожку WAV (24 кГц, mono, 16-bit PCM) для сборки MP4 без вызовов TTS"
+                  >
+                    <Upload className="w-4 h-4 text-[#0E7C86]" />
+                    <span>Загрузить готовую дорожку WAV</span>
+                  </button>
+
                   {/* 3. Download .SRT Subtitles (Point 8: disabled when turns.length === 0) */}
                   <button
                     type="button"
@@ -6579,7 +7006,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-semibold text-[#0A5A62] flex items-center gap-1.5">
                         <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#0E7C86]" />
-                        {`Пакет ${batchProgress.currentBatch} / ${batchProgress.totalBatches}`}
+                        {voiceLockMode ? 'Фоновая задача Voice Lock' : `Пакет ${batchProgress.currentBatch} / ${batchProgress.totalBatches}`}
                       </span>
                       <span className="font-mono text-[11px] font-bold text-[#0E7C86]">
                         {batchProgress.completedTurns} / {batchProgress.totalTurns} реплик ({batchProgress.percent}%)
@@ -6596,6 +7023,47 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                     <p className="text-[11px] text-[#5D594E] leading-snug">
                       {batchProgress.statusText}
                     </p>
+
+                    {voiceLockSpeakerProgress.length > 0 && (
+                      <div className="space-y-2 pt-2 border-t border-[rgba(22,21,17,0.08)]">
+                        {voiceLockSpeakerProgress.map((sp) => (
+                          <div
+                            key={sp.speakerId}
+                            className={`p-2.5 rounded-xl border text-[11px] space-y-1.5 ${
+                              sp.stage === 'failed'
+                                ? 'bg-red-50 border-red-200 text-red-900'
+                                : sp.stage === 'done'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                : 'bg-[#FAF8F4] border-[rgba(22,21,17,0.1)] text-[#161511]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold truncate">
+                                {sp.speakerName} ({sp.turnsCount} репл.)
+                              </span>
+                              <span className="font-mono text-[10px] font-bold shrink-0">
+                                {sp.progress}%
+                              </span>
+                            </div>
+                            <div className="w-full bg-white/80 h-1.5 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full transition-all duration-300 ${
+                                  sp.stage === 'failed'
+                                    ? 'bg-red-500'
+                                    : sp.stage === 'done'
+                                    ? 'bg-emerald-500'
+                                    : 'bg-[#0E7C86]'
+                                }`}
+                                style={{ width: `${Math.max(8, sp.progress)}%` }}
+                              />
+                            </div>
+                            <p className="text-[10.5px] opacity-90 leading-snug">
+                              {sp.error ? `Ошибка: ${sp.error}` : sp.statusTextRu}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -6616,7 +7084,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                 <p className="text-[11px] text-[#5D594E] leading-relaxed">
                   1) В Шаге 01 загрузите видео (до 15 мин) и проверьте раскадровку.<br />
                   2) В Шаге 02 выберите голоса (например, женский для Девушки и ваш клон голоса Shohrux для Мужчины).<br />
-                  3) Нажмите <strong>«🎯 Озвучить Дубляж 1:1 по Таймкодам»</strong> или скачайте .SRT субтитры уже сейчас.
+                  3) Нажмите <strong>«🎯 Озвучить Дубляж 1:1 по Таймкодам»</strong>, загрузите готовую дорожку WAV или скачайте .SRT субтитры.
                 </p>
                 {cachedTurnsInDbCount > 0 && (
                   <div className="pt-1 space-y-2">
@@ -6638,6 +7106,15 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                     </button>
                   </div>
                 )}
+                <button
+                  type="button"
+                  onClick={() => readyWavInputRef.current?.click()}
+                  className="btn-pill btn-ghost w-full text-xs py-2.5 px-4 inline-flex items-center justify-center gap-1.5 border border-[rgba(14,124,134,0.3)] text-[#0A5A62] hover:bg-[rgba(14,124,134,0.06)] font-semibold cursor-pointer"
+                  title="Загрузить готовую мастер-дорожку WAV (24 кГц, mono, 16-bit PCM) для сборки MP4 без вызовов TTS"
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#0E7C86]" />
+                  <span>Загрузить готовую дорожку WAV</span>
+                </button>
                 <button
                   type="button"
                   onClick={handleDownloadSrt}

@@ -83,6 +83,7 @@ import {
   type SpeakerVoiceType,
 } from "./server/services/dubbing/batchDialogueEngine.ts";
 import { synthesizeDialogueInVoiceLockMode } from "./server/services/dubbing/voiceLockEngine.ts";
+import { createVoiceLockRouter } from "./server/services/dubbing/voiceLockJobStore.ts";
 import {
   isFakeDubbingTtsEnabled,
   generateSyntheticTurnPcm,
@@ -1610,6 +1611,7 @@ app.use("/api", (req, res, next) => {
 app.use([
   "/api/podcast/synthesize",
   "/api/podcast/synthesize-dialogue",
+  "/api/podcast/voice-lock/start",
   "/api/podcast/synthesize-single-turn",
   "/api/podcast/parse-verbatim-storyboard",
   "/api/podcast/generate-script",
@@ -5656,7 +5658,8 @@ function resolveSpeakerVoiceProfile(
   turn: any,
   host1Voice: any = {},
   host2Voice: any = {},
-  speakerVoicesMap: Record<string, any> = {}
+  speakerVoicesMap: Record<string, any> = {},
+  preferSpeakerSettingsOverTurn: boolean = false
 ): {
   voiceId: string;
   voiceType: SpeakerVoiceType;
@@ -5682,10 +5685,11 @@ function resolveSpeakerVoiceProfile(
 
   const isFemale = explicitGender === "female";
 
+  const speakerSettingsVoiceId = customEntry.voiceId || customEntry.id;
   let rawVoiceId = String(
-    turn?.voiceId ||
-      customEntry.voiceId ||
-      customEntry.id ||
+    (preferSpeakerSettingsOverTurn
+      ? speakerSettingsVoiceId || turn?.voiceId
+      : turn?.voiceId || speakerSettingsVoiceId) ||
       (speakerId === "HOST_1"
         ? isFemale
           ? "Kore"
@@ -5701,10 +5705,16 @@ function resolveSpeakerVoiceProfile(
     rawVoiceId = "voice_17raj9ewke3g";
   }
 
-  const explicitVoiceTypeRaw = String(turn?.voiceType || customEntry?.voiceType || "").trim().toLowerCase();
+  const explicitVoiceTypeRaw = String(
+    (preferSpeakerSettingsOverTurn
+      ? customEntry?.voiceType || turn?.voiceType
+      : turn?.voiceType || customEntry?.voiceType) || ""
+  )
+    .trim()
+    .toLowerCase();
   const hasReplicatedPayload = Boolean(
-    turn?.replicatedVoiceConfig?.voiceSampleAudio ||
-      customEntry?.replicatedVoiceConfig?.voiceSampleAudio
+    customEntry?.replicatedVoiceConfig?.voiceSampleAudio ||
+      turn?.replicatedVoiceConfig?.voiceSampleAudio
   );
 
   let voiceType: SpeakerVoiceType;
@@ -5723,7 +5733,9 @@ function resolveSpeakerVoiceProfile(
   }
 
   const rawBase = String(
-    turn?.baseVoice || customEntry.baseVoice || resolveCanonicalBaseVoice(rawVoiceId)
+    (preferSpeakerSettingsOverTurn
+      ? customEntry.baseVoice || resolveCanonicalBaseVoice(rawVoiceId) || turn?.baseVoice
+      : turn?.baseVoice || customEntry.baseVoice || resolveCanonicalBaseVoice(rawVoiceId)) || ""
   ).trim();
 
   let baseVoice = "Charon";
@@ -5750,9 +5762,9 @@ function resolveSpeakerVoiceProfile(
   }
 
   const identityVersion = String(
-    turn?.identityVersion ||
-      customEntry?.identityVersion ||
-      getKnownIdentityVersionForVoice(rawVoiceId) ||
+    (preferSpeakerSettingsOverTurn
+      ? customEntry?.identityVersion || getKnownIdentityVersionForVoice(rawVoiceId) || turn?.identityVersion
+      : turn?.identityVersion || customEntry?.identityVersion || getKnownIdentityVersionForVoice(rawVoiceId)) ||
       (voiceType === "prebuilt" ? `${baseVoice.toLowerCase()}-prebuilt-v1` : `${rawVoiceId}-v1`)
   ).trim();
 
@@ -6003,6 +6015,18 @@ async function synthesizeTurnWithDurationCascade({
   }
 }
 
+// Background Voice Lock job API (/start, /status/:jobId, /clips/:jobId) for Cloud Run-safe browser execution
+app.use(
+  "/api/podcast/voice-lock",
+  createVoiceLockRouter({
+    getAiClient: () => ai,
+    requireAuth,
+    requireCreditBalance,
+    isEmailAdmin,
+    resolveSpeakerVoiceProfile,
+  })
+);
+
 // Synthesize N-speaker dialogue / dubbing with independent voices, cloned voice support, and strict timecode alignment
 app.post(
   "/api/podcast/synthesize-dialogue",
@@ -6082,7 +6106,8 @@ app.post(
           turn,
           host1Voice,
           host2Voice,
-          mergedSpeakerVoices
+          mergedSpeakerVoices,
+          voiceLockMode === "full_speaker_tracks"
         );
 
         const customEntry =

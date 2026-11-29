@@ -1,0 +1,830 @@
+/**
+ * Browser-Flow HTTP End-to-End Automated Test Suite for Voice Lock (DUBBING_FAKE_TTS=1, 0 live TTS calls).
+ *
+ * Verifies every requirement for Cloud Run-safe browser execution:
+ *  1. Tiggo 8 (79 turns, 523s):
+ *     - POST /api/podcast/voice-lock/start returns < 2s with jobId;
+ *     - GET /status/:jobId polls until done;
+ *     - GET /clips/:jobId streams clips in <= 8 MB chunks;
+ *     - Every HTTP response < 25 MB;
+ *     - Exact 2 TTS calls; 79 turns;
+ *     - Client-side stitchDialogueTurnsClient produces exact 523s master WAV.
+ *  2. Synthetic 11-minute script (660s, 110 turns, 2 speakers):
+ *     - Every HTTP response < 25 MB (clips <= 8 MB across chunks);
+ *     - Exact 2 TTS calls; 110 turns;
+ *     - Client-side stitched master WAV has exact 660s duration.
+ *  3. Voice resolution on import & toggle:
+ *     - Import with Voice Lock OFF then toggle ON -> voice_din40bswsfcy & voice_jobdfz42xizz on ALL turns;
+ *     - Import with Voice Lock ON -> preserves M2/F1 (does NOT overwrite with built-in voices);
+ *     - Server uses host1Voice/host2Voice over stale turn.voiceId ("Charon"/"Kore").
+ *  4. Same-gender speakers (2 male / 2 female):
+ *     - Never assigns the same voice to both;
+ *     - Rejects BEFORE TTS (0 TTS calls) with exact Russian error message.
+ *  5. Ready WAV upload (24 kHz mono 16-bit PCM, 0 TTS calls):
+ *     - Valid WAV accepted, non-24kHz / stereo rejected;
+ *     - Warning with BOTH durations emitted when |wavDur - videoDur| > 0.5s.
+ *  6. Parallel speaker crash isolation (Promise.all):
+ *     - When speaker 2 crashes/throws, speaker 1 still completes, saves to cache, and remains downloadable.
+ *  7. Security checks:
+ *     - Cross-user access to /status/:jobId and /clips/:jobId returns HTTP 403;
+ *     - Invalid/traversal jobId returns HTTP 400.
+ */
+
+import assert from "assert";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import http from "http";
+import express from "express";
+import { parseReadyScript, pickBuiltInVoiceForGender } from "../src/utils/readyScriptParser.ts";
+import {
+  AZIZ_VOICE_LOCK_M2,
+  VERONIKA_VOICE_LOCK_F1,
+  PREBUILT_VOICE_PROFILES,
+} from "../src/data/voices.ts";
+import { stitchDialogueTurnsClient } from "../src/utils/clientMasterStitcher.ts";
+import {
+  validateReadyMasterWav,
+  validateVoiceLockSpeakerPair,
+  applyVoiceLockToggleToSpeakersAndTurns,
+  resolveVoicesForImportedScript,
+} from "../src/utils/voiceLockClientHelpers.ts";
+import {
+  isStoredVoiceId,
+  setTtsPayloadObserverForTesting,
+  type SpeakerVoiceType,
+  type TtsPayloadObservation,
+} from "../server/services/dubbing/batchDialogueEngine.ts";
+import {
+  setVoiceLockFakeFaultInjectorForTesting,
+} from "../server/services/dubbing/voiceLockEngine.ts";
+import { createVoiceLockRouter } from "../server/services/dubbing/voiceLockJobStore.ts";
+import { buildWav24k } from "../server/services/dubbing/batchAudioSlicer.ts";
+
+process.env.DUBBING_FAKE_TTS = "1";
+
+const FIXTURE_PATH = path.resolve(
+  process.cwd(),
+  "scripts",
+  "fixtures",
+  "01_tiggo_8_hybrid_uz_dublyaj_v4.txt"
+);
+
+const MAX_RESPONSE_BYTES = 25 * 1024 * 1024; // 25 MB hard ceiling
+const MAX_CLIPS_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB clip chunk ceiling
+
+function testResolveSpeakerVoiceProfile(
+  speakerId: string,
+  turn: any,
+  host1Voice: any = {},
+  host2Voice: any = {},
+  speakerVoicesMap: Record<string, any> = {},
+  preferSpeakerSettingsOverTurn: boolean = false
+): {
+  voiceId: string;
+  voiceType: SpeakerVoiceType;
+  identityVersion: string;
+  baseVoice: string;
+  speakerName: string;
+  gender: "female" | "male";
+  baseSpeechStyle: string;
+} {
+  const customEntry =
+    speakerVoicesMap[speakerId] ||
+    (speakerId === "HOST_1" ? host1Voice : speakerId === "HOST_2" ? host2Voice : null) ||
+    {};
+
+  const explicitGender: "female" | "male" =
+    customEntry.gender === "female" || customEntry.gender === "male"
+      ? customEntry.gender
+      : turn?.speakerGender === "female"
+        ? "female"
+        : "male";
+
+  const speakerSettingsVoiceId = customEntry.voiceId || customEntry.id;
+  const rawVoiceId = String(
+    (preferSpeakerSettingsOverTurn
+      ? speakerSettingsVoiceId || turn?.voiceId
+      : turn?.voiceId || speakerSettingsVoiceId) ||
+      (explicitGender === "female" ? "Kore" : "Charon")
+  ).trim();
+
+  const voiceType: SpeakerVoiceType = isStoredVoiceId(rawVoiceId)
+    ? customEntry?.voiceType === "replicated"
+      ? "replicated"
+      : "prompted"
+    : "prebuilt";
+
+  const baseVoice = String(
+    (preferSpeakerSettingsOverTurn
+      ? customEntry.baseVoice || turn?.baseVoice
+      : turn?.baseVoice || customEntry.baseVoice) ||
+      (explicitGender === "female" ? "Kore" : "Charon")
+  ).trim();
+
+  const identityVersion = String(
+    customEntry?.identityVersion ||
+      (rawVoiceId === AZIZ_VOICE_LOCK_M2.id
+        ? AZIZ_VOICE_LOCK_M2.identityVersion
+        : rawVoiceId === VERONIKA_VOICE_LOCK_F1.id
+          ? VERONIKA_VOICE_LOCK_F1.identityVersion
+          : `${rawVoiceId}-v1`)
+  );
+
+  return {
+    voiceId: rawVoiceId,
+    voiceType,
+    identityVersion,
+    baseVoice,
+    speakerName: String(turn?.speakerName || customEntry.name || speakerId),
+    gender: explicitGender,
+    baseSpeechStyle: "",
+  };
+}
+
+function buildCustomWavHeader(params: {
+  sampleRate: number;
+  numChannels: number;
+  bitsPerSample: number;
+  durationSec: number;
+}): Uint8Array {
+  const { sampleRate, numChannels, bitsPerSample, durationSec } = params;
+  const bytesPerSample = bitsPerSample / 8;
+  const dataBytes = Math.round(sampleRate * durationSec) * numChannels * bytesPerSample;
+  const buf = Buffer.alloc(44 + dataBytes, 0);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(numChannels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * numChannels * bytesPerSample, 28);
+  buf.writeUInt16LE(numChannels * bytesPerSample, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+async function fetchJsonChecked(
+  url: string,
+  init: RequestInit = {},
+  maxAllowedBytes = MAX_RESPONSE_BYTES
+): Promise<{ status: number; byteLength: number; elapsedMs: number; json: any }> {
+  const t0 = Date.now();
+  const res = await fetch(url, init);
+  const rawText = await res.text();
+  const elapsedMs = Date.now() - t0;
+  const byteLength = Buffer.byteLength(rawText, "utf8");
+  assert(
+    byteLength <= maxAllowedBytes,
+    `HTTP response exceeded limit: ${byteLength} bytes > ${maxAllowedBytes} bytes for ${url}`
+  );
+  assert(elapsedMs < 60_000, `HTTP request exceeded 60s timeout (${elapsedMs}ms) for ${url}`);
+  const json = rawText ? JSON.parse(rawText) : {};
+  return { status: res.status, byteLength, elapsedMs, json };
+}
+
+async function pollUntilSettled(
+  baseUrl: string,
+  jobId: string,
+  authHeader: string
+): Promise<any> {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const { status, json } = await fetchJsonChecked(
+      `${baseUrl}/api/podcast/voice-lock/status/${encodeURIComponent(jobId)}`,
+      { headers: { Authorization: authHeader } },
+      512 * 1024 // status payload must always be compact (< 512 KB)
+    );
+    assert.strictEqual(status, 200, `Unexpected status HTTP ${status}: ${JSON.stringify(json)}`);
+    if (json.status === "done" || json.status === "failed") {
+      return json;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Timed out polling job ${jobId}`);
+}
+
+async function downloadAllClipsChecked(
+  baseUrl: string,
+  jobId: string,
+  authHeader: string,
+  maxBytesParam = 7_500_000
+): Promise<{ turns: any[]; chunksCount: number; maxChunkBytes: number }> {
+  const allTurns: any[] = [];
+  let offset = 0;
+  let chunksCount = 0;
+  let maxChunkBytes = 0;
+
+  while (true) {
+    const { status, byteLength, json } = await fetchJsonChecked(
+      `${baseUrl}/api/podcast/voice-lock/clips/${encodeURIComponent(jobId)}?offset=${offset}&maxBytes=${maxBytesParam}`,
+      { headers: { Authorization: authHeader } },
+      MAX_CLIPS_CHUNK_BYTES
+    );
+    assert.strictEqual(status, 200, `Clips HTTP ${status}: ${JSON.stringify(json)}`);
+    chunksCount++;
+    if (byteLength > maxChunkBytes) maxChunkBytes = byteLength;
+
+    const batch = Array.isArray(json.turns) ? json.turns : [];
+    allTurns.push(...batch);
+
+    if (!json.hasMore || typeof json.nextOffset !== "number" || json.nextOffset <= offset) {
+      break;
+    }
+    offset = json.nextOffset;
+  }
+
+  return { turns: allTurns, chunksCount, maxChunkBytes };
+}
+
+function buildSynthetic11MinTurns(): any[] {
+  const turns: any[] = [];
+  const totalTurns = 110;
+  for (let i = 0; i < totalTurns; i++) {
+    const isHost1 = i % 2 === 0;
+    const startSec = i * 6;
+    const endSec = Math.min(659, startSec + 4.8);
+    turns.push({
+      id: `syn-${i + 1}`,
+      speakerId: isHost1 ? "HOST_1" : "HOST_2",
+      speakerName: isHost1 ? "Азиз" : "Вероника",
+      speakerGender: isHost1 ? "male" : "female",
+      startSec,
+      endSec,
+      intonationRu: i % 5 === 0 ? "С лёгкой улыбкой" : "Спокойно, ровно",
+      text: isHost1
+        ? `Aziz navbatdagi avtomobil sinovida ${i + 1}-raqamli muhim detalni tushuntiradi.`
+        : `Veronika bu jihat haydovchi uchun kundalik yo'lda qanchalik qulayligini aytadi, qism ${i + 1}.`,
+    });
+  }
+  return turns;
+}
+
+async function runTests() {
+  const tmpJobsDir = fs.mkdtempSync(path.join(os.tmpdir(), "ovozstudio-vl-jobs-"));
+  const app = express();
+  app.use(express.json({ limit: "25mb" }));
+
+  // Test auth middleware simulating user uid from Bearer token ("Bearer uid:user-a")
+  const mockAuth: express.RequestHandler = (req, res, next) => {
+    const auth = String(req.headers.authorization || "");
+    const m = auth.match(/^Bearer\s+uid:([a-zA-Z0-9_-]+)$/);
+    if (!m) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+    (req as any).uid = m[1];
+    (req as any).userEmail = `${m[1]}@test.local`;
+    (req as any).userBalance = 1000;
+    (req as any).deductCredits = async () => 990;
+    return next();
+  };
+
+  const mockCredits = () => mockAuth;
+
+  app.use(
+    "/api/podcast/voice-lock",
+    createVoiceLockRouter({
+      getAiClient: () => ({}) as any,
+      requireAuth: mockAuth,
+      requireCreditBalance: mockCredits,
+      isEmailAdmin: (email) => email === "admin@test.local",
+      resolveSpeakerVoiceProfile: testResolveSpeakerVoiceProfile,
+      jobsRootDir: tmpJobsDir,
+    })
+  );
+
+  const server = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const addr = server.address();
+  assert(addr && typeof addr === "object", "Failed to bind test HTTP server");
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const authUserA = "Bearer uid:user-a";
+  const authUserB = "Bearer uid:user-b";
+
+  const observations: TtsPayloadObservation[] = [];
+  setTtsPayloadObserverForTesting((obs) => observations.push(obs));
+
+  let passed = 0;
+  try {
+    // =========================================================================
+    // TEST 1: Tiggo 8 Full Browser Flow (POST /start < 2s -> /status -> /clips <= 8 MB -> client stitch 523s)
+    // =========================================================================
+    {
+      const rawTiggo = fs.readFileSync(FIXTURE_PATH, "utf-8");
+      const parsedTiggo = parseReadyScript(rawTiggo);
+      assert.strictEqual(parsedTiggo.ok, true, "Tiggo 8 fixture must parse cleanly");
+      assert.strictEqual(parsedTiggo.turns.length, 79, "Tiggo 8 must have 79 turns");
+
+      // Deliberately inject STALE built-in voiceId ("Charon"/"Kore") onto turns
+      // to verify server ALWAYS prioritizes host1Voice/host2Voice over turn.voiceId!
+      const sp1 = parsedTiggo.speakers.find((s) => s.speakerId === "HOST_1")!;
+      const sp2 = parsedTiggo.speakers.find((s) => s.speakerId === "HOST_2")!;
+      const staleTurns = parsedTiggo.turns.map((t) => ({
+        ...t,
+        voiceId: t.speakerGender === "female" ? "Kore" : "Charon",
+        baseVoice: t.speakerGender === "female" ? "Kore" : "Charon",
+        voiceType: "prebuilt",
+      }));
+
+      const host1Voice =
+        sp1.gender === "male"
+          ? {
+              voiceId: AZIZ_VOICE_LOCK_M2.id,
+              voiceType: "prompted",
+              identityVersion: AZIZ_VOICE_LOCK_M2.identityVersion,
+              baseVoice: "Charon",
+              gender: "male",
+              name: sp1.name,
+            }
+          : {
+              voiceId: VERONIKA_VOICE_LOCK_F1.id,
+              voiceType: "prompted",
+              identityVersion: VERONIKA_VOICE_LOCK_F1.identityVersion,
+              baseVoice: "Kore",
+              gender: "female",
+              name: sp1.name,
+            };
+      const host2Voice =
+        sp2.gender === "male"
+          ? {
+              voiceId: AZIZ_VOICE_LOCK_M2.id,
+              voiceType: "prompted",
+              identityVersion: AZIZ_VOICE_LOCK_M2.identityVersion,
+              baseVoice: "Charon",
+              gender: "male",
+              name: sp2.name,
+            }
+          : {
+              voiceId: VERONIKA_VOICE_LOCK_F1.id,
+              voiceType: "prompted",
+              identityVersion: VERONIKA_VOICE_LOCK_F1.identityVersion,
+              baseVoice: "Kore",
+              gender: "female",
+              name: sp2.name,
+            };
+
+      observations.length = 0;
+      const startRes = await fetchJsonChecked(`${baseUrl}/api/podcast/voice-lock/start`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authUserA,
+        },
+        body: JSON.stringify({
+          turns: staleTurns,
+          host1Voice,
+          host2Voice,
+          masterAudioMode: "time_aligned",
+          totalVideoDurationSec: 523,
+          bypassCache: true,
+        }),
+      });
+
+      assert.strictEqual(startRes.status, 200, `POST /start failed: ${JSON.stringify(startRes.json)}`);
+      assert(startRes.elapsedMs < 2000, `POST /start took ${startRes.elapsedMs}ms (>= 2000ms limit)`);
+      assert(typeof startRes.json.jobId === "string" && startRes.json.jobId.startsWith("vljob_"));
+
+      const finalStatus = await pollUntilSettled(baseUrl, startRes.json.jobId, authUserA);
+      assert.strictEqual(finalStatus.status, "done", `Expected done, got ${JSON.stringify(finalStatus)}`);
+      assert.strictEqual(finalStatus.overallSuccess, true, "Tiggo 8 overallSuccess should be true");
+      assert.strictEqual(finalStatus.ttsCallsUsed, 2, `Expected exact 2 TTS calls, got ${finalStatus.ttsCallsUsed}`);
+      assert.strictEqual(finalStatus.totalTurns, 79, `Expected 79 turns, got ${finalStatus.totalTurns}`);
+
+      // Verify server used M2 & F1 from host1Voice/host2Voice, NOT stale turn.voiceId ("Charon"/"Kore")
+      const observedVoiceIds = new Set(observations.map((o) => o.voiceId));
+      assert(observedVoiceIds.has(AZIZ_VOICE_LOCK_M2.id), "Expected Aziz M2 voiceId in TTS observation");
+      assert(observedVoiceIds.has(VERONIKA_VOICE_LOCK_F1.id), "Expected Veronika F1 voiceId in TTS observation");
+      assert(!observedVoiceIds.has("Charon") && !observedVoiceIds.has("Kore"), "Stale prebuilt voices leaked!");
+
+      const { turns: clips, chunksCount, maxChunkBytes } = await downloadAllClipsChecked(
+        baseUrl,
+        startRes.json.jobId,
+        authUserA
+      );
+      assert.strictEqual(clips.length, 79, `Expected 79 downloaded clips, got ${clips.length}`);
+      assert(maxChunkBytes <= MAX_CLIPS_CHUNK_BYTES, `Clip chunk exceeded 8 MB: ${maxChunkBytes}`);
+
+      // Stitch locally in browser to exact 523s video duration
+      const stitched = stitchDialogueTurnsClient({
+        turns: clips,
+        masterAudioMode: "time_aligned",
+        totalVideoDurationSec: 523,
+      });
+      assert(
+        Math.abs(stitched.totalDurationSeconds - 523) <= 0.05,
+        `Expected Tiggo 8 stitched master === 523s, got ${stitched.totalDurationSeconds}s`
+      );
+      console.log(
+        `✅ [1/7] Tiggo 8 HTTP Flow: POST /start=${startRes.elapsedMs}ms (<2s), TTS=${finalStatus.ttsCallsUsed}, clips=${clips.length} in ${chunksCount} chunk(s) (max ${(maxChunkBytes / 1024 / 1024).toFixed(2)} MB <= 8 MB), master=${stitched.totalDurationSeconds}s`
+      );
+      passed++;
+
+      // =========================================================================
+      // TEST 7 (inline with active jobId): Security ownership & path traversal checks
+      // =========================================================================
+      const forbiddenStatus = await fetchJsonChecked(
+        `${baseUrl}/api/podcast/voice-lock/status/${encodeURIComponent(startRes.json.jobId)}`,
+        { headers: { Authorization: authUserB } }
+      );
+      assert.strictEqual(forbiddenStatus.status, 403, "Cross-user /status must return 403");
+
+      const forbiddenClips = await fetchJsonChecked(
+        `${baseUrl}/api/podcast/voice-lock/clips/${encodeURIComponent(startRes.json.jobId)}`,
+        { headers: { Authorization: authUserB } }
+      );
+      assert.strictEqual(forbiddenClips.status, 403, "Cross-user /clips must return 403");
+
+      const badJobIdRes = await fetchJsonChecked(
+        `${baseUrl}/api/podcast/voice-lock/status/${encodeURIComponent("..%2F..%2Fetc%2Fpasswd")}`,
+        { headers: { Authorization: authUserA } }
+      );
+      assert.strictEqual(badJobIdRes.status, 400, "Invalid/traversal jobId must return 400");
+      console.log("✅ [7/7] Security: cross-user 403 & invalid jobId 400 verified");
+      passed++;
+    }
+
+    // =========================================================================
+    // TEST 2: Synthetic 11-Minute Script (660s, 110 turns, 2 speakers)
+    // =========================================================================
+    {
+      const synTurns = buildSynthetic11MinTurns();
+      const startRes = await fetchJsonChecked(`${baseUrl}/api/podcast/voice-lock/start`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authUserA,
+        },
+        body: JSON.stringify({
+          turns: synTurns,
+          host1Voice: {
+            voiceId: AZIZ_VOICE_LOCK_M2.id,
+            voiceType: "prompted",
+            identityVersion: AZIZ_VOICE_LOCK_M2.identityVersion,
+            baseVoice: "Charon",
+            gender: "male",
+            name: "Азиз",
+          },
+          host2Voice: {
+            voiceId: VERONIKA_VOICE_LOCK_F1.id,
+            voiceType: "prompted",
+            identityVersion: VERONIKA_VOICE_LOCK_F1.identityVersion,
+            baseVoice: "Kore",
+            gender: "female",
+            name: "Вероника",
+          },
+          masterAudioMode: "time_aligned",
+          totalVideoDurationSec: 660,
+          bypassCache: true,
+        }),
+      });
+      assert.strictEqual(startRes.status, 200, `11-min /start failed: ${JSON.stringify(startRes.json)}`);
+      assert(startRes.elapsedMs < 2000, `11-min /start took ${startRes.elapsedMs}ms`);
+
+      const finalStatus = await pollUntilSettled(baseUrl, startRes.json.jobId, authUserA);
+      assert.strictEqual(finalStatus.status, "done");
+      assert.strictEqual(finalStatus.ttsCallsUsed, 2, "11-min script must use exact 2 TTS calls");
+      assert.strictEqual(finalStatus.totalTurns, 110);
+
+      // Download with 7.5 MB default budget AND also verify pagination with a smaller 4 MB budget
+      const dlDefault = await downloadAllClipsChecked(baseUrl, startRes.json.jobId, authUserA, 7_500_000);
+      assert.strictEqual(dlDefault.turns.length, 110);
+      assert(dlDefault.maxChunkBytes <= MAX_CLIPS_CHUNK_BYTES);
+
+      const dlMulti = await downloadAllClipsChecked(baseUrl, startRes.json.jobId, authUserA, 4_000_000);
+      assert.strictEqual(dlMulti.turns.length, 110);
+      assert(dlMulti.chunksCount >= 2, `Expected multi-chunk pagination for 11-min clips, got ${dlMulti.chunksCount}`);
+      assert(dlMulti.maxChunkBytes <= 4_000_000 + 8192);
+
+      const stitched660 = stitchDialogueTurnsClient({
+        turns: dlDefault.turns,
+        masterAudioMode: "time_aligned",
+        totalVideoDurationSec: 660,
+      });
+      assert(
+        Math.abs(stitched660.totalDurationSeconds - 660) <= 0.05,
+        `Expected 11-min stitched master === 660s, got ${stitched660.totalDurationSeconds}s`
+      );
+      console.log(
+        `✅ [2/7] Synthetic 11-min (660s, 110 turns): TTS=2, chunks=${dlDefault.chunksCount} (max ${(dlDefault.maxChunkBytes / 1024 / 1024).toFixed(2)} MB <= 8 MB), multi-chunk test=${dlMulti.chunksCount} chunks, master=${stitched660.totalDurationSeconds}s`
+      );
+      passed++;
+    }
+
+    // =========================================================================
+    // TEST 3: Import & Voice Lock Toggle Helpers
+    // =========================================================================
+    {
+      const rawTiggo = fs.readFileSync(FIXTURE_PATH, "utf-8");
+      const parsedTiggo = parseReadyScript(rawTiggo);
+      const sp1 = parsedTiggo.speakers.find((s) => s.speakerId === "HOST_1")!;
+      const sp2 = parsedTiggo.speakers.find((s) => s.speakerId === "HOST_2")!;
+
+      // 3a: Import with Voice Lock OFF (assigns built-in), then toggle Voice Lock ON -> all turns get M2 & F1
+      const importedOff = resolveVoicesForImportedScript({
+        voiceLockMode: false,
+        sp1Gender: sp1.gender,
+        sp2Gender: sp2.gender,
+        currentSpeaker1VoiceId: "",
+        currentSpeaker2VoiceId: "",
+        turns: parsedTiggo.turns,
+        pickBuiltInVoice: (gender, exclude) => pickBuiltInVoiceForGender(PREBUILT_VOICE_PROFILES, gender, exclude),
+      });
+      assert(
+        importedOff.turns.every((t) => t.voiceType === "prebuilt"),
+        "Standard import should assign built-in voices"
+      );
+
+      const toggledOn = applyVoiceLockToggleToSpeakersAndTurns({
+        enabled: true,
+        speaker1Gender: sp1.gender,
+        speaker2Gender: sp2.gender,
+        speaker1VoiceId: importedOff.speaker1VoiceId || "",
+        speaker2VoiceId: importedOff.speaker2VoiceId || "",
+        turns: importedOff.turns,
+      });
+      assert.strictEqual(toggledOn.sameGenderErrorRu, undefined);
+      const maleExpected = AZIZ_VOICE_LOCK_M2.id;
+      const femaleExpected = VERONIKA_VOICE_LOCK_F1.id;
+      for (const t of toggledOn.turns) {
+        const expectedVoice = t.speakerGender === "female" ? femaleExpected : maleExpected;
+        assert.strictEqual(t.voiceId, expectedVoice, `Turn ${t.id} voiceId mismatch after toggle`);
+        assert.strictEqual(t.voiceType, "prompted", `Turn ${t.id} voiceType must be prompted after toggle`);
+      }
+
+      // 3b: Import while Voice Lock is ALREADY ON -> keeps M2 & F1 (never overwrites with built-in)
+      const importedOn = resolveVoicesForImportedScript({
+        voiceLockMode: true,
+        sp1Gender: sp1.gender,
+        sp2Gender: sp2.gender,
+        currentSpeaker1VoiceId: sp1.gender === "male" ? maleExpected : femaleExpected,
+        currentSpeaker2VoiceId: sp2.gender === "male" ? maleExpected : femaleExpected,
+        turns: parsedTiggo.turns,
+        pickBuiltInVoice: (gender, exclude) => pickBuiltInVoiceForGender(PREBUILT_VOICE_PROFILES, gender, exclude),
+      });
+      assert.strictEqual(importedOn.sameGenderErrorRu, undefined);
+      for (const t of importedOn.turns) {
+        const expectedVoice = t.speakerGender === "female" ? femaleExpected : maleExpected;
+        assert.strictEqual(t.voiceId, expectedVoice, `Turn ${t.id} overwritten on import with Voice Lock ON`);
+        assert.strictEqual(t.voiceType, "prompted");
+      }
+      console.log("✅ [3/7] Import + Voice Lock toggle: M2 & F1 applied/preserved on all 79 turns");
+      passed++;
+    }
+
+    // =========================================================================
+    // TEST 4: Two Same-Gender Speakers (2 Male & 2 Female) -> Error BEFORE TTS (0 TTS calls)
+    // =========================================================================
+    {
+      const twoMaleTurns = [
+        { id: "m1", speakerId: "HOST_1", speakerName: "Азиз", speakerGender: "male" as const, startSec: 0, endSec: 3, text: "Salom hammaga." },
+        { id: "m2", speakerId: "HOST_2", speakerName: "Тимур", speakerGender: "male" as const, startSec: 4, endSec: 7, text: "Assalomu alaykum." },
+      ];
+
+      // Client toggle check: must NEVER assign same voice to both male speakers
+      const toggleTwoMales = applyVoiceLockToggleToSpeakersAndTurns({
+        enabled: true,
+        speaker1Gender: "male",
+        speaker2Gender: "male",
+        speaker1VoiceId: "Charon",
+        speaker2VoiceId: "Fenrir",
+        turns: twoMaleTurns as any,
+      });
+      assert.notStrictEqual(
+        toggleTwoMales.speaker1VoiceId,
+        toggleTwoMales.speaker2VoiceId,
+        "Must never assign identical voiceId to two male speakers"
+      );
+      assert.strictEqual(
+        toggleTwoMales.sameGenderErrorRu,
+        "Для двух мужских ведущих нужен второй постоянный голос"
+      );
+
+      // Client pre-flight check
+      const clientCheck = validateVoiceLockSpeakerPair([
+        { speakerId: "HOST_1", gender: "male", voiceId: AZIZ_VOICE_LOCK_M2.id },
+        { speakerId: "HOST_2", gender: "male", voiceId: AZIZ_VOICE_LOCK_M2.id },
+      ]);
+      assert.strictEqual(clientCheck.ok, false);
+      if (!clientCheck.ok) {
+        assert.strictEqual(clientCheck.errorRu, "Для двух мужских ведущих нужен второй постоянный голос");
+      }
+
+      // Server POST /start check: 2 male speakers with same voice -> HTTP 400 & 0 TTS calls
+      observations.length = 0;
+      const maleServerRes = await fetchJsonChecked(`${baseUrl}/api/podcast/voice-lock/start`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authUserA,
+        },
+        body: JSON.stringify({
+          turns: twoMaleTurns,
+          host1Voice: { voiceId: AZIZ_VOICE_LOCK_M2.id, voiceType: "prompted", gender: "male", name: "Азиз" },
+          host2Voice: { voiceId: AZIZ_VOICE_LOCK_M2.id, voiceType: "prompted", gender: "male", name: "Тимур" },
+          masterAudioMode: "time_aligned",
+          totalVideoDurationSec: 10,
+        }),
+      });
+      assert.strictEqual(maleServerRes.status, 400);
+      assert(
+        String(maleServerRes.json.error || "").includes("Для двух мужских ведущих нужен второй постоянный голос"),
+        `Unexpected 2-male error: ${JSON.stringify(maleServerRes.json)}`
+      );
+      assert.strictEqual(observations.length, 0, "Expected 0 TTS calls for 2 male speakers");
+
+      // Server POST /start check: 2 female speakers -> HTTP 400 & 0 TTS calls
+      const twoFemaleTurns = [
+        { id: "f1", speakerId: "HOST_1", speakerName: "Вероника", speakerGender: "female" as const, startSec: 0, endSec: 3, text: "Salom do'stlar." },
+        { id: "f2", speakerId: "HOST_2", speakerName: "Малика", speakerGender: "female" as const, startSec: 4, endSec: 7, text: "Xush kelibsiz." },
+      ];
+      const femaleServerRes = await fetchJsonChecked(`${baseUrl}/api/podcast/voice-lock/start`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authUserA,
+        },
+        body: JSON.stringify({
+          turns: twoFemaleTurns,
+          host1Voice: { voiceId: VERONIKA_VOICE_LOCK_F1.id, voiceType: "prompted", gender: "female", name: "Вероника" },
+          host2Voice: { voiceId: VERONIKA_VOICE_LOCK_F1.id, voiceType: "prompted", gender: "female", name: "Малика" },
+          masterAudioMode: "time_aligned",
+          totalVideoDurationSec: 10,
+        }),
+      });
+      assert.strictEqual(femaleServerRes.status, 400);
+      assert(
+        String(femaleServerRes.json.error || "").includes("Для двух женских ведущих нужен второй постоянный голос"),
+        `Unexpected 2-female error: ${JSON.stringify(femaleServerRes.json)}`
+      );
+      assert.strictEqual(observations.length, 0, "Expected 0 TTS calls for 2 female speakers");
+      console.log("✅ [4/7] Same-gender guard (2 male & 2 female): rejected BEFORE TTS (0 TTS calls)");
+      passed++;
+    }
+
+    // =========================================================================
+    // TEST 5: Ready WAV Validation (24 kHz mono 16-bit PCM, 0 TTS calls, > 0.5s warning with both durations)
+    // =========================================================================
+    {
+      observations.length = 0;
+
+      // Valid 24 kHz mono 16-bit WAV matching video duration (within 0.5s) -> OK, no warning
+      const validWavBytes = buildCustomWavHeader({
+        sampleRate: 24000,
+        numChannels: 1,
+        bitsPerSample: 16,
+        durationSec: 522.8,
+      });
+      const okClose = validateReadyMasterWav(validWavBytes, 523.0);
+      assert.strictEqual(okClose.ok, true, `Valid WAV rejected: ${okClose.errorRu}`);
+      assert.strictEqual(okClose.durationMismatchWarning, undefined, "Diff 0.2s should NOT warn");
+
+      // Valid WAV with > 0.5s mismatch -> OK + warning showing BOTH durations
+      const mismatchWavBytes = buildCustomWavHeader({
+        sampleRate: 24000,
+        numChannels: 1,
+        bitsPerSample: 16,
+        durationSec: 512.0,
+      });
+      const okWarn = validateReadyMasterWav(mismatchWavBytes, 523.0);
+      assert.strictEqual(okWarn.ok, true);
+      assert(
+        typeof okWarn.durationMismatchWarning === "string" &&
+          okWarn.durationMismatchWarning.includes("512.00") &&
+          okWarn.durationMismatchWarning.includes("523.00"),
+        `Warning must include both durations (512.00 and 523.00), got: ${okWarn.durationMismatchWarning}`
+      );
+
+      // Invalid sample rate (44.1 kHz) -> rejected
+      const badRate = validateReadyMasterWav(
+        buildCustomWavHeader({ sampleRate: 44100, numChannels: 1, bitsPerSample: 16, durationSec: 2 }),
+        2
+      );
+      assert.strictEqual(badRate.ok, false, "44.1 kHz WAV must be rejected");
+
+      // Invalid channel count (stereo) -> rejected
+      const badStereo = validateReadyMasterWav(
+        buildCustomWavHeader({ sampleRate: 24000, numChannels: 2, bitsPerSample: 16, durationSec: 2 }),
+        2
+      );
+      assert.strictEqual(badStereo.ok, false, "Stereo WAV must be rejected");
+
+      assert.strictEqual(observations.length, 0, "Ready WAV check must perform 0 TTS calls");
+      console.log(
+        `✅ [5/7] Ready WAV validation: 24kHz mono 16-bit accepted (0 TTS), bad formats rejected, mismatch warning="${okWarn.durationMismatchWarning}"`
+      );
+      passed++;
+    }
+
+    // =========================================================================
+    // TEST 6: One Track Crashes/Fails in Promise.all -> Second Track Preserved & Downloadable
+    // =========================================================================
+    {
+      const partialTurns = [
+        { id: "p1", speakerId: "HOST_1", speakerName: "Азиз", speakerGender: "male", startSec: 0, endSec: 4, text: "Salom, bugun yangi krossoverni sinab ko'ramiz." },
+        { id: "p2", speakerId: "HOST_2", speakerName: "Вероника", speakerGender: "female", startSec: 5, endSec: 9, text: "Ha, bu mashina juda qiziqarli ko'rinadi." },
+        { id: "p3", speakerId: "HOST_1", speakerName: "Азиз", speakerGender: "male", startSec: 10, endSec: 14, text: "Keling, avval uning saloni va qulayliklariga qaraymiz." },
+        { id: "p4", speakerId: "HOST_2", speakerName: "Вероника", speakerGender: "female", startSec: 15, endSec: 19, text: "Uchinchi qator ham keng ekan." },
+      ];
+
+      setVoiceLockFakeFaultInjectorForTesting(({ speaker }) => {
+        if (speaker.speakerId === "HOST_2") {
+          return { throwError: "Simulated Gemini 503 crash on HOST_2" };
+        }
+        return null;
+      });
+
+      const startRes = await fetchJsonChecked(`${baseUrl}/api/podcast/voice-lock/start`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authUserA,
+        },
+        body: JSON.stringify({
+          turns: partialTurns,
+          host1Voice: {
+            voiceId: AZIZ_VOICE_LOCK_M2.id,
+            voiceType: "prompted",
+            identityVersion: AZIZ_VOICE_LOCK_M2.identityVersion,
+            baseVoice: "Charon",
+            gender: "male",
+            name: "Азиз",
+          },
+          host2Voice: {
+            voiceId: VERONIKA_VOICE_LOCK_F1.id,
+            voiceType: "prompted",
+            identityVersion: VERONIKA_VOICE_LOCK_F1.identityVersion,
+            baseVoice: "Kore",
+            gender: "female",
+            name: "Вероника",
+          },
+          masterAudioMode: "time_aligned",
+          totalVideoDurationSec: 22,
+          bypassCache: true,
+        }),
+      });
+      assert.strictEqual(startRes.status, 200);
+
+      const finalStatus = await pollUntilSettled(baseUrl, startRes.json.jobId, authUserA);
+      setVoiceLockFakeFaultInjectorForTesting(null);
+
+      assert.strictEqual(finalStatus.status, "done", "Job must finish as done when 1 of 2 tracks succeeds");
+      assert.strictEqual(finalStatus.partialSuccess, true, "partialSuccess must be true");
+      assert.strictEqual(finalStatus.overallSuccess, false, "overallSuccess must be false");
+
+      const host1Track = finalStatus.speakerTracks.find((t: any) => t.speakerId === "HOST_1");
+      const host2Track = finalStatus.speakerTracks.find((t: any) => t.speakerId === "HOST_2");
+      assert.strictEqual(host1Track?.status, "ok", "HOST_1 must succeed when HOST_2 crashes");
+      assert.strictEqual(host2Track?.status, "failed", "HOST_2 must be marked failed");
+      assert(
+        String(host2Track?.error || "").includes("Simulated Gemini 503 crash on HOST_2"),
+        `HOST_2 error text must be preserved: ${host2Track?.error}`
+      );
+
+      const { turns: downloaded } = await downloadAllClipsChecked(baseUrl, startRes.json.jobId, authUserA);
+      const host1Clips = downloaded.filter((t) => t.speakerId === "HOST_1");
+      const host2Clips = downloaded.filter((t) => t.speakerId === "HOST_2");
+      assert.strictEqual(host1Clips.length, 2);
+      assert(
+        host1Clips.every((t) => typeof t.audioBase64 === "string" && t.audioBase64.length > 100 && t.qa === "ok"),
+        "All surviving HOST_1 clips must be intact & downloadable"
+      );
+      assert(
+        host2Clips.every((t) => t.synthesisFailed === true && t.qa === "failed"),
+        "Crashed HOST_2 turns must be marked failed"
+      );
+
+      // Verify surviving clips still stitch cleanly
+      const stitchedPartial = stitchDialogueTurnsClient({
+        turns: downloaded,
+        masterAudioMode: "time_aligned",
+        totalVideoDurationSec: 22,
+      });
+      assert(Math.abs(stitchedPartial.totalDurationSeconds - 22) <= 0.1);
+      console.log(
+        "✅ [6/7] Parallel Promise.all crash isolation: HOST_2 crashed, HOST_1 preserved & downloadable"
+      );
+      passed++;
+    }
+
+    console.log(`\n🎉 ALL ${passed}/7 VOICE LOCK BROWSER-FLOW HTTP E2E TESTS PASSED (0 live TTS calls)!`);
+  } finally {
+    setVoiceLockFakeFaultInjectorForTesting(null);
+    setTtsPayloadObserverForTesting(null);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    try {
+      fs.rmSync(tmpJobsDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+runTests().catch((err) => {
+  console.error("❌ Voice Lock Browser-Flow test FAILED:", err);
+  process.exit(1);
+});
