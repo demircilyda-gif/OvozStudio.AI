@@ -7,7 +7,7 @@ export const YUGAY_BURKHANOV_METADATA = {
   host1VoiceId: 'ulugbek-history',
   host2Name: 'Ayubxon Burxanov',
   host2Role: 'Mehmon / Tadbirkor',
-  host2VoiceId: 'voice_17raj9ewke3g',
+  host2VoiceId: 'sherzod-investigation',
   videoId: 'dQw4w9WgXcQ',
   embedUrl: 'https://www.youtube.com/embed/dQw4w9WgXcQ',
 };

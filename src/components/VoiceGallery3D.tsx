@@ -307,7 +307,7 @@ export interface VoiceGallery3DProps {
 
 export const VoiceGallery3D: React.FC<VoiceGallery3DProps> = ({
   voices,
-  selectedVoiceId = 'voice_17raj9ewke3g',
+  selectedVoiceId = '',
   onSelectVoice,
   lang = 'uz',
   className = '',

@@ -448,7 +448,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
   // Speaker 2 (Default: Cloned Male Voice or male expert voice)
   const [speaker2GenderFilter, setSpeaker2GenderFilter] = useState<'all' | 'female' | 'male'>('all');
   const [speaker2VoiceId, setSpeaker2VoiceId] = useState<string>(() => {
-    return userClonedVoiceId || 'voice_17raj9ewke3g';
+    return userClonedVoiceId;
   });
   const [speaker2Name, setSpeaker2Name] = useState<string>('Спикер 2 (М)');
   const [speaker2Role, setSpeaker2Role] = useState<string>('Эксперт · Собеседник');
@@ -2235,7 +2235,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           storyboardText: storyboardTextRu,
-          userClonedVoiceId: userClonedVoiceId || 'voice_17raj9ewke3g',
+          userClonedVoiceId: userClonedVoiceId,
         }),
       });
 
@@ -2460,7 +2460,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       formData.append('generateStoryboardViaGemini', shouldRunAnalysis ? 'true' : 'false');
       formData.append('storyboardIsEmpty', shouldRunAnalysis && isStoryboardFieldEmpty ? 'true' : 'false');
       formData.append('videoDurationSec', String(localDurationSec > 0 ? localDurationSec : 60));
-      formData.append('userClonedVoiceId', userClonedVoiceId || 'voice_17raj9ewke3g');
+      formData.append('userClonedVoiceId', userClonedVoiceId);
 
       const res = await authFetch('/api/podcast/upload-dubbing-video', {
         method: 'POST',
@@ -3492,7 +3492,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         tempo: speaker1Tempo,
       };
       const host2VoicePayload = {
-        voiceId: speaker2Profile?.voiceId || speaker2Profile?.id || 'voice_17raj9ewke3g',
+        voiceId: speaker2Profile?.voiceId || speaker2Profile?.id || userClonedVoiceId,
         voiceType: speaker2Profile?.voiceType,
         identityVersion: speaker2Profile?.identityVersion,
         name: speaker2Name,
@@ -3675,7 +3675,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
           : {}),
       };
       const host2VoicePayload = {
-        voiceId: speaker2Profile?.voiceId || speaker2Profile?.id || 'voice_17raj9ewke3g',
+        voiceId: speaker2Profile?.voiceId || speaker2Profile?.id || userClonedVoiceId,
         voiceType: speaker2Profile?.voiceType,
         identityVersion: speaker2Profile?.identityVersion,
         name: speaker2Name,
@@ -4435,7 +4435,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         : {}),
     };
     const host2VoicePayload = {
-      voiceId: speaker2Profile?.voiceId || speaker2Profile?.id || 'voice_17raj9ewke3g',
+      voiceId: speaker2Profile?.voiceId || speaker2Profile?.id || userClonedVoiceId,
       voiceType: speaker2Profile?.voiceType,
       identityVersion: speaker2Profile?.identityVersion,
       name: speaker2Name,

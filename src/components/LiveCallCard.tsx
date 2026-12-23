@@ -255,7 +255,7 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                 {isSuperTaxi
                   ? "0 TOKEN WAV SALOM · JONLI EFIR · O'ZBEKCHA"
                   : callMode === 'cloned'
-                  ? "SHAXSIY OVOZ (SHOHRUX) · OQIMLI AUDIO · SAVE_LEAD CRM"
+                  ? "SAQLANGAN OVOZ · OQIMLI AUDIO · SAVE_LEAD CRM"
                   : "0 TOKEN WAV SALOM · JONLI EFIR (LIVE) · SAVE_LEAD CRM"}
               </span>
             </p>
@@ -404,7 +404,9 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                           : 'text-[#5D594E] hover:text-[#161511]'
                       }`}
                     >
-                      <span>🎙️ {lang === 'uz' ? 'Shaxsiy Ovoz (Shohrux)' : 'Личный Голос (Шохрух)'}</span>
+                      <span>🎙️ {isAdmin
+                        ? lang === 'uz' ? 'Shaxsiy Ovoz (Shohrux)' : 'Личный Голос (Шохрух)'
+                        : lang === 'uz' ? 'Studiya ovozi' : 'Студийный голос'}</span>
                     </button>
                   </div>
                 </div>

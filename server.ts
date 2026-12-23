@@ -8,6 +8,13 @@ import fs from "fs";
 import path from "path";
 import Stripe from "stripe";
 import { GoogleGenAI, Modality, Type, ThinkingLevel, EndSensitivity, StartSensitivity } from "@google/genai";
+import {
+  DEFAULT_VOICE,
+  hidePrivateVoices,
+  isOwnerVoiceAlias,
+  isPrivateVoiceId,
+  OWNER_VOICE_ID,
+} from "./server/privateVoices.ts";
 import { YoutubeTranscript } from "youtube-transcript";
 import { assertSafeUrl, safeDownload, UnsafeUrlError } from "./server/safeFetch.ts";
 import { GeminiYouTubeAdapter } from "./server/services/mediaIngest/adapters/geminiYoutubeAdapter.ts";
@@ -608,27 +615,6 @@ function cleanScriptForSpeech(rawText: string): {
   };
 }
 
-let cachedShohruxSampleBase64: string | null = null;
-function getShohruxReplicatedSampleBase64(): string | null {
-  if (cachedShohruxSampleBase64) return cachedShohruxSampleBase64;
-  try {
-    const candidates = [
-      path.resolve(process.cwd(), "public", "audio", "previews", "voice_17raj9ewke3g.wav"),
-      path.resolve(process.cwd(), "public", "audio", "previews", "shohrux.wav"),
-    ];
-    for (const p of candidates) {
-      if (fs.existsSync(p)) {
-        const buf = fs.readFileSync(p);
-        if (buf.length > 1000) {
-          cachedShohruxSampleBase64 = buf.toString("base64");
-          return cachedShohruxSampleBase64;
-        }
-      }
-    }
-  } catch {}
-  return null;
-}
-
 /**
  * Universal High-Reliability Speech Synthesizer for Gemini TTS
  * - Supports Cloned Voice (voice_17raj9ewke3g / user-replicated / Shohrux via replicatedVoiceConfig)
@@ -768,15 +754,8 @@ export async function generateGeminiSpeechPcm({
     exactStoredVoiceId = rawVoiceIdTrimmed;
   } else if (isStoredVoiceId(rawVoiceNameTrimmed)) {
     exactStoredVoiceId = rawVoiceNameTrimmed;
-  } else if (
-    rawIdLower === "user-replicated" ||
-    rawIdLower === "shohrux" ||
-    rawIdLower === "shokhrukh" ||
-    rawKey === "user-replicated" ||
-    rawKey === "shohrux" ||
-    rawKey === "shokhrukh"
-  ) {
-    exactStoredVoiceId = "voice_17raj9ewke3g";
+  } else if (isOwnerVoiceAlias(rawIdLower) || isOwnerVoiceAlias(rawKey)) {
+    exactStoredVoiceId = OWNER_VOICE_ID;
   }
 
   const isStoredCustomVoice =
@@ -1604,7 +1583,7 @@ app.use("/api", (req, res, next) => {
   ) {
     return next();
   }
-  return requireAuth(req, res, next);
+  return requireAuth(req, res, () => hidePrivateVoices(req, res, next));
 });
 
 // Apply Generation Limiter to generating endpoints
@@ -1835,7 +1814,9 @@ app.post("/api/gemini/update-key", requireAuth, requireAdmin, async (req, res) =
 });
 
 // List all voices from Google AI Studio / Gemini Voices API
-app.get("/api/voices", async (_req, res) => {
+app.get("/api/voices", async (req, res) => {
+  const isAdmin = isEmailAdmin((req as any).userEmail);
+  const defaultVoiceId = isAdmin ? OWNER_VOICE_ID : DEFAULT_VOICE;
   try {
     const listResponse = await ai.voices.list();
     const rawVoices = (listResponse.voices || []).map((v: any) => ({
@@ -1873,9 +1854,9 @@ app.get("/api/voices", async (_req, res) => {
     const hasVerified = rawVoices.some(
       (v: any) => v.id === verifiedUserVoice.id,
     );
-    const allVoices = hasVerified
-      ? rawVoices
-      : [verifiedUserVoice, ...rawVoices];
+    const allVoices = (hasVerified ? rawVoices : [verifiedUserVoice, ...rawVoices]).filter(
+      (v: any) => isAdmin || !isPrivateVoiceId(v.id)
+    );
 
     const replicatedVoices = allVoices.filter(
       (v: any) => v.type === "replicated",
@@ -1888,7 +1869,7 @@ app.get("/api/voices", async (_req, res) => {
       replicatedVoices,
       promptedVoices,
       prebuiltVoices,
-      defaultVoiceId: "voice_17raj9ewke3g",
+      defaultVoiceId,
       totalCount: allVoices.length,
     });
   } catch (error: any) {
@@ -1904,13 +1885,14 @@ app.get("/api/voices", async (_req, res) => {
       isReplicatedVoice: true,
       languageCode: "uz-UZ",
     };
+    const fallbackVoices = isAdmin ? [fallbackUserVoice] : [];
     res.json({
-      voices: [fallbackUserVoice],
-      replicatedVoices: [fallbackUserVoice],
+      voices: fallbackVoices,
+      replicatedVoices: fallbackVoices,
       promptedVoices: [],
       prebuiltVoices: [],
-      defaultVoiceId: "voice_17raj9ewke3g",
-      totalCount: 1,
+      defaultVoiceId,
+      totalCount: fallbackVoices.length,
     });
   }
 });
@@ -3258,6 +3240,9 @@ app.get("/api/billing/verify-session/:sessionId", async (req, res) => {
 app.get("/api/voices/:id", async (req, res) => {
   try {
     const { id } = req.params;
+    if (isPrivateVoiceId(id) && !isEmailAdmin((req as any).userEmail)) {
+      return res.status(404).json({ error: "Ovoz topilmadi" });
+    }
     const voice = await ai.voices.get(id);
     res.json(voice);
   } catch (error: any) {
@@ -5746,16 +5731,15 @@ function resolveSpeakerVoiceProfile(
       (speakerId === "HOST_1"
         ? isFemale
           ? "Kore"
-          : "voice_17raj9ewke3g"
+          : DEFAULT_VOICE
         : isFemale
           ? "Kore"
           : "Fenrir")
   ).trim();
 
   // Map legacy Shokhrukh aliases to exact stored voice ID
-  const rawLower = rawVoiceId.toLowerCase();
-  if (rawLower === "user-replicated" || rawLower === "shohrux" || rawLower === "shokhrukh") {
-    rawVoiceId = "voice_17raj9ewke3g";
+  if (isOwnerVoiceAlias(rawVoiceId)) {
+    rawVoiceId = OWNER_VOICE_ID;
   }
 
   const explicitVoiceTypeRaw = String(
@@ -8526,16 +8510,14 @@ function resolveAgentTtsVoiceConfig(rawVoice?: string): {
   cacheKey: string;
 } {
   const clean = String(rawVoice || "Charon").trim();
-  const lower = clean.toLowerCase();
   const isCustom =
-    lower === "user-replicated" ||
-    lower === "shohrux" ||
+    isOwnerVoiceAlias(clean) ||
     clean.startsWith("voice_") ||
     clean.startsWith("voicekey_");
 
   const actualCustomId =
-    lower === "user-replicated" || lower === "shohrux"
-      ? "voice_17raj9ewke3g"
+    isOwnerVoiceAlias(clean)
+      ? OWNER_VOICE_ID
       : clean;
   const canonicalBase = resolveCanonicalBaseVoice(clean);
   const fallbackVoiceConfig = {
@@ -8560,7 +8542,7 @@ function resolveAgentTtsVoiceConfig(rawVoice?: string): {
 // Pre-cached 0.3s backchannel fillers ("Xo'p...", "Ha...", "Bo'ldi...") in Cloned or Prebuilt Voice
 app.get("/api/agent/realtor-filler.wav", async (req, res) => {
   try {
-    const rawVoice = String(req.query.voice || "voice_17raj9ewke3g").trim();
+    const rawVoice = String(req.query.voice || DEFAULT_VOICE).trim();
     const lang = String(req.query.lang || "uz").trim() === "ru" ? "ru" : "uz";
     const idx = Math.max(0, Math.min(2, Number(req.query.idx || 0) || 0));
     const { primaryVoiceConfig, fallbackVoiceConfig, customIdToTrack, cacheKey } =

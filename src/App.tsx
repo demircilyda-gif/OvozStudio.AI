@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { SlimIconRail, AppTab } from './components/SlimIconRail';
 import { ScriptCanvas } from './components/ScriptCanvas';
@@ -24,7 +24,7 @@ import { AdminDashboardTab } from './components/AdminDashboardTab';
 import { TtsStudio } from './components/TtsStudio';
 import { useAuth } from './context/AuthContext';
 import { PODCAST_CATEGORIES } from './data/categories';
-import { PREBUILT_VOICE_PROFILES, USER_REPLICATED_VOICE, DEFAULT_USER_VOICE } from './data/voices';
+import { PREBUILT_VOICE_PROFILES, USER_REPLICATED_VOICE, getDefaultVoice } from './data/voices';
 import { VoiceProfile, PodcastCategory, AmbientSoundscape } from './types/podcast';
 import { getAllPodcastsFromDb, savePodcastToDb, deletePodcastFromDb } from './utils/db';
 import { getMappedTimbrePrompt } from './utils/audioUtils';
@@ -135,7 +135,7 @@ export default function App() {
   }, [activeTab, studioMode]);
 
   // Voices State: Always ensure all prebuilt catalog voices are present
-  const [voices, setVoices] = useState<VoiceProfile[]>(() => {
+  const [allVoices, setVoices] = useState<VoiceProfile[]>(() => {
     try {
       // Clear stale legacy caches that caused missing voices or 0 voices on gender filter
       localStorage.removeItem('podkast_uz_voices');
@@ -190,9 +190,15 @@ export default function App() {
     return PREBUILT_VOICE_PROFILES;
   });
 
-  const [selectedVoiceId, setSelectedVoiceId] = useState<string>(() => {
-    return USER_REPLICATED_VOICE.id;
-  });
+  // The owner's clone is available to admins only; the server enforces this too.
+  const voices = useMemo(
+    () => (isAdmin ? allVoices : allVoices.filter((v) => v.id !== USER_REPLICATED_VOICE.id)),
+    [allVoices, isAdmin]
+  );
+
+  const [chosenVoiceId, setSelectedVoiceId] = useState<string | null>(null);
+  const activeVoice = voices.find((v) => v.id === chosenVoiceId) || getDefaultVoice(isAdmin);
+  const selectedVoiceId = activeVoice.id;
 
   // Selected Category
   const [selectedCategory, setSelectedCategory] = useState<PodcastCategory>(PODCAST_CATEGORIES[0]);
@@ -354,7 +360,6 @@ export default function App() {
     }
   }, [voices]);
 
-  const activeVoice = voices.find((v) => v.id === selectedVoiceId) || DEFAULT_USER_VOICE;
 
   const getBreadcrumbTitle = (): string => {
     if (activeTab === 'studio') {
@@ -884,7 +889,6 @@ export default function App() {
                   {activeTab === 'agent' && (
                     <VoiceAgentTab
                       voices={voices}
-                      userClonedVoiceId={selectedVoiceId}
                       lang={lang}
                     />
                   )}

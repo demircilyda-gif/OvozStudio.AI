@@ -42,6 +42,7 @@ import {
   Navigation,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { AZIZ_VOICE_LOCK_M2, USER_REPLICATED_VOICE } from '../data/voices';
 import { getVoicePreviewUrl } from '../data/voicePreviews';
 import { connectAudioElement } from '../utils/audioReactive';
 import {
@@ -54,7 +55,6 @@ import { authFetch, getCurrentIdToken } from '../utils/authFetch';
 
 interface VoiceAgentTabProps {
   voices: VoiceProfile[];
-  userClonedVoiceId: string;
   lang: 'uz' | 'ru';
 }
 
@@ -209,14 +209,14 @@ const PERSONA_TOPICS: Record<AgentPersonaType, { defaultTopicUz: string; default
 
 export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
   voices,
-  userClonedVoiceId,
   lang,
 }) => {
   const { isAuthenticated, isAdmin, requireAuth, syncCredits, logGeneration } = useAuth();
-  const shokhrukhVoiceId =
-    userClonedVoiceId && userClonedVoiceId !== 'user-replicated'
-      ? userClonedVoiceId
-      : 'voice_17raj9ewke3g';
+  // Default for calls in a stored voice: the owner's clone for admins, a shared studio voice for others
+  const defaultStoredVoiceId = isAdmin ? USER_REPLICATED_VOICE.id : AZIZ_VOICE_LOCK_M2.id;
+  const storedVoiceLabel = isAdmin
+    ? lang === 'uz' ? 'Shaxsiy Ovoz (Shohrux)' : 'Личный Голос (Шохрух)'
+    : lang === 'uz' ? 'Studiya ovozi' : 'Студийный голос';
 
   // Call Engine Mode: 'live' = Gemini 3.8 Live API WebSocket (~0.3s, 5 official voices), 'cloned' = Custom Cloned Voice via Gemini 3.8 Flash TTS
   const [callMode, setCallMode] = useState<'live' | 'cloned'>('live');
@@ -224,33 +224,11 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
   const [callTopic, setCallTopic] = useState<string>("Assalomu alaykum, Skverga mashina yuboring (Amir Temur xiyoboni)");
   const [agentVoiceId, setAgentVoiceId] = useState<string>('Aoede');
 
-  // Replicated / Custom voices from user's library (plus default Shohrux cloned voice)
-  const clonedVoiceOptions = React.useMemo<VoiceProfile[]>(() => {
-    const customList = voices.filter((v) => v.isReplicatedVoice || v.isUserCustomVoice || v.id.startsWith('voice_'));
-    const hasShohrux = customList.some((v) => v.id === shokhrukhVoiceId || v.voiceId === shokhrukhVoiceId);
-    if (!hasShohrux) {
-      return [
-        {
-          id: shokhrukhVoiceId,
-          voiceId: shokhrukhVoiceId,
-          name: lang === 'ru' ? 'Шохрух (Клонированный голос)' : 'Shohrux (Klonlangan ovoz)',
-          gender: 'male',
-          baseVoice: 'Puck',
-          timbre: 'Samimiy va jonli',
-          tempo: '1.0x',
-          pitchLevel: "O'rta (Bariton)",
-          style: lang === 'ru'
-            ? 'Оригинальный клонированный тембр автора (Gemini Voice Replication)'
-            : 'Muallifning maxsus klonlangan shaxsiy ovozi (Gemini Voice Replication)',
-          customPersonaPrompt: 'Shaxsiy podkast va rieltor ohangi',
-          isUserCustomVoice: true,
-          isReplicatedVoice: true,
-        },
-        ...customList,
-      ];
-    }
-    return customList;
-  }, [voices, shokhrukhVoiceId, lang]);
+  // Stored voices the user may use (App.tsx leaves the owner's clone out for everyone but admins)
+  const clonedVoiceOptions = React.useMemo<VoiceProfile[]>(
+    () => voices.filter((v) => v.isReplicatedVoice || v.isUserCustomVoice || v.id.startsWith('voice_')),
+    [voices]
+  );
 
   // Built-in instant voice preview (0 tokens, pre-saved)
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
@@ -2043,7 +2021,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             onSelectCallMode={(mode) => {
               setCallMode(mode);
               if (mode === 'cloned') {
-                setAgentVoiceId(shokhrukhVoiceId);
+                setAgentVoiceId(defaultStoredVoiceId);
               } else if (agentVoiceId.startsWith('voice_')) {
                 setAgentVoiceId('Aoede');
               }
@@ -2134,8 +2112,8 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                 />
               )}
               <span className="text-[10px] font-bold text-[#EDEAE2] mt-1 uppercase tracking-wider font-mono">
-                {agentVoiceId === shokhrukhVoiceId
-                  ? 'SHOHRUX'
+                {agentVoiceId === defaultStoredVoiceId
+                  ? isAdmin ? 'SHOHRUX' : 'AZIZ'
                   : agentVoiceId === 'Aoede'
                   ? 'MADINA'
                   : agentVoiceId === 'Charon'
@@ -3005,7 +2983,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                       type="button"
                       onClick={() => {
                         setCallMode('cloned');
-                        setAgentVoiceId(shokhrukhVoiceId);
+                        setAgentVoiceId(defaultStoredVoiceId);
                       }}
                       className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
                         callMode === 'cloned'
@@ -3014,7 +2992,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                       }`}
                     >
                       <Sparkles className="w-3.5 h-3.5 text-[#C98A12]" />
-                      <span>{lang === 'uz' ? '🎙️ Shaxsiy Ovoz (Shohrux)' : '🎙️ Личный Голос (Шохрух)'}</span>
+                      <span>🎙️ {storedVoiceLabel}</span>
                     </button>
                   </div>
                 </div>
@@ -3100,14 +3078,12 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                       <Sparkles className="w-4 h-4 text-[#C98A12] shrink-0 mt-0.5" />
                       <div>
                         <b className="font-semibold block">
-                          {lang === 'uz'
-                            ? "Shaxsiy Ovoz Rejimi (Shohrux va Klonlangan Ovozlar)"
-                            : "Режим Личного Голоса (Шохрух и Клонированные Голоса)"}
+                          {storedVoiceLabel}
                         </b>
                         <p className="text-[11px] text-[#5D594E] mt-0.5 leading-relaxed">
                           {lang === 'uz'
-                            ? "Shaxsiy klonlangan ovozda (Shohrux yoki «Ovozlarim» bo'limida yaratilgan ovozlarda) oqimli (streaming) rejimda, 0% chet el aksentsiz suhbatlashish."
-                            : "Живой телефонный разговор вашим собственным клонированным голосом (голос Шохруха или голоса из раздела «Голоса») в потоковом режиме без иностранного акцента."}
+                            ? "Shaxsiy klonlangan ovozda («Ovozlar» bo'limidagi ovozlarda) oqimli (streaming) rejimda, 0% chet el aksentsiz suhbatlashish."
+                            : "Живой телефонный разговор выбранным голосом из раздела «Голоса» в потоковом режиме без иностранного акцента."}
                         </p>
                       </div>
                     </div>
@@ -3161,7 +3137,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                         <h4 className="text-base font-bold text-[#161511]">
                           {callMode === 'live'
                             ? (lang === 'uz' ? "Jonli Efir (Live) tayyor" : "Живой Эфир (Live) готов")
-                            : (lang === 'uz' ? "Shaxsiy Ovoz (Shohrux) tayyor" : "Личный Голос (Шохрух) готов")}
+                            : (lang === 'uz' ? `${storedVoiceLabel} tayyor` : `${storedVoiceLabel} готов`)}
                         </h4>
                       </div>
                       <p className="text-xs text-[#5D594E] leading-relaxed">
@@ -3170,8 +3146,8 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                               ? "⚡ Jonli WebSocket orqali ~0.3s tezkor suhbat. Gapni bo'lish va tabiiy dialog."
                               : "⚡ Прямое двустороннее соединение (~0.3 сек отклик) с естественным перебиванием.")
                           : (lang === 'uz'
-                              ? "🎙️ Shaxsiy ovozda (Shohrux) 0.3s tezkor reaktsiya va oqimli javob."
-                              : "🎙️ Разговор вашим личным голосом (Шохрух) с мгновенной реакцией 0.3с и потоковым звуком.")}
+                              ? "🎙️ Tanlangan ovozda 0.3s tezkor reaktsiya va oqimli javob."
+                              : "🎙️ Разговор выбранным голосом с мгновенной реакцией 0.3с и потоковым звуком.")}
                       </p>
                     </div>
 

@@ -59,8 +59,8 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
   const [activeTab, setActiveTab] = useState<'studio-voices' | 'replication' | 'voice-design' | 'parameters'>('studio-voices');
 
   // Form State
-  const [voiceName, setVoiceName] = useState(editingVoice?.name || 'SHOKHRUKH (Mening Haqiqiy Ovozim)');
-  const [voiceId, setVoiceId] = useState(editingVoice?.voiceId || 'voice_17raj9ewke3g');
+  const [voiceName, setVoiceName] = useState(editingVoice?.name || '');
+  const [voiceId, setVoiceId] = useState(editingVoice?.voiceId || '');
   const [baseVoice, setBaseVoice] = useState<BaseVoiceModel>(editingVoice?.baseVoice || 'Charon');
   const [timbre, setTimbre] = useState(editingVoice?.timbre || 'Haqiqiy shaxsiy tembr (OvozStudio Voice Replication)');
   const [tempo, setTempo] = useState(editingVoice?.tempo || 'Vazmin (1.0x)');
@@ -109,7 +109,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
 
   useEffect(() => {
     if (editingVoice) {
-      setVoiceName(editingVoice.name || 'SHOKHRUKH (Mening Haqiqiy Ovozim)');
+      setVoiceName(editingVoice.name || '');
       setVoiceId(editingVoice.voiceId || '');
       setBaseVoice(editingVoice.baseVoice || 'Charon');
       setTimbre(editingVoice.timbre || 'Haqiqiy shaxsiy tembr (OvozStudio Voice Replication)');
@@ -496,8 +496,8 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
                 </div>
                 <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed">
                   {lang === 'uz'
-                    ? 'OvozStudio platformasida 30 soniyalik ovoz namunasi va biometrik tasdiq orqali shaxsiy ovozingiz nusxalanadi (Replication). Tizim sizning unikal Voice ID (masalan, voice_17raj9ewke3g) orqali aynan sizning ovozingizda kontent sintez qiladi.'
-                    : 'В OvozStudio создана точная цифровая копия вашего голоса (Voice Replication). Система использует уникальный Voice ID (например, voice_17raj9ewke3g), чтобы аудио звучало точно вашим тембром и манерой.'}
+                    ? 'OvozStudio platformasida 30 soniyalik ovoz namunasi va biometrik tasdiq orqali shaxsiy ovozingiz nusxalanadi (Replication). Tizim sizning unikal Voice ID (masalan, voice_abc123) orqali aynan sizning ovozingizda kontent sintez qiladi.'
+                    : 'В OvozStudio создана точная цифровая копия вашего голоса (Voice Replication). Система использует уникальный Voice ID (например, voice_abc123), чтобы аудио звучало точно вашим тембром и манерой.'}
                 </p>
               </div>
 
@@ -522,7 +522,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
                   {detectedVoices.filter((v) => v.type === 'replicated' || v.type === 'prompted').length === 0 ? (
                     <div className="p-4 rounded-2xl bg-white border border-[rgba(22,21,17,0.14)] text-center space-y-2">
                       <p className="text-xs text-[#5D594E] font-mono">
-                        {lang === 'uz' ? 'Standart nusxalangan ovoz: SHOKHRUKH (voice_17raj9ewke3g)' : 'Стандартный голос: SHOKHRUKH (voice_17raj9ewke3g)'}
+                        {lang === 'uz' ? "Hozircha saqlangan ovozlar yo'q" : 'Пока нет сохранённых голосов'}
                       </p>
                     </div>
                   ) : (
@@ -603,8 +603,8 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
 
                 <div className="p-3 rounded-xl bg-[#F4F1EA] text-xs text-[#5D594E] leading-relaxed">
                   {lang === 'uz'
-                    ? "Agar sizda tayyor Voice ID mavjud bo'lsa (masalan: voice_17raj9ewke3g), uni bu yerga kiriting. Qayta rozilik audiosi yozish talab etilmaydi — ovoz darhol butun platformada faollashadi!"
-                    : "Если у вас есть готовый Voice ID (например: voice_17raj9ewke3g), просто вставьте его сюда. Никаких повторных записей согласия — голос мгновенно активируется во всех разделах!"}
+                    ? "Agar sizda tayyor Voice ID mavjud bo'lsa (masalan: voice_abc123), uni bu yerga kiriting. Qayta rozilik audiosi yozish talab etilmaydi — ovoz darhol butun platformada faollashadi!"
+                    : "Если у вас есть готовый Voice ID (например: voice_abc123), просто вставьте его сюда. Никаких повторных записей согласия — голос мгновенно активируется во всех разделах!"}
                 </div>
 
                 <div className="flex flex-col sm:flex-row gap-2">
@@ -612,7 +612,7 @@ export const VoiceStudioModal: React.FC<VoiceStudioModalProps> = ({
                     type="text"
                     value={voiceId}
                     onChange={(e) => setVoiceId(e.target.value.trim())}
-                    placeholder="Masalan: voice_17raj9ewke3g yoki voicekey_..."
+                    placeholder="Masalan: voice_abc123 yoki voicekey_..."
                     className="flex-1 px-4 py-2.5 rounded-xl bg-white border border-[rgba(22,21,17,0.18)] text-[#161511] font-mono text-xs focus:outline-none focus:border-[#0E7C86] focus:ring-1 focus:ring-[#0E7C86]"
                   />
                   <button
