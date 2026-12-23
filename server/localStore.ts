@@ -1,11 +1,9 @@
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { isEmailAdmin, getAdminEmails } from './authUtils.ts';
+import { APP_ROOT } from './env.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DATA_DIR = path.resolve(__dirname, '../data');
+const DATA_DIR = path.resolve(APP_ROOT, 'data');
 const STORAGE_FILE = path.join(DATA_DIR, 'app_storage.json');
 
 export interface StoredUser {
