@@ -58,6 +58,8 @@ import { assembleStrictTimecodeMasterPcm } from "../server/services/verbatimStor
 import { PCM_BYTES_PER_SEC, PCM_SAMPLE_RATE } from "../server/services/dubbing/batchAudioSlicer.ts";
 
 process.env.DUBBING_FAKE_TTS = "1";
+// Этот набор проверяет режим отката (один запрос на спикера). Режим частей: test-voice-lock-chunks.ts
+process.env.VOICE_LOCK_CHUNKED ??= "0";
 
 const FIXTURE_PATH = path.resolve(
   process.cwd(),

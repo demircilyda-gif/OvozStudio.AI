@@ -120,6 +120,36 @@ export function validateReadyMasterWav(
   };
 }
 
+/**
+ * Голоса для двух спикеров, найденных при разборе видео. Спикеры одного пола никогда не получают
+ * один и тот же голос: второму подбирается голос того же пола с другой базовой моделью.
+ * `prefer` возвращает привычный голос по умолчанию для пола (может вернуть undefined).
+ */
+export function assignDistinctSpeakerVoices<
+  V extends { id: string; baseVoice?: string; gender?: string; category?: string }
+>(params: {
+  voices: V[];
+  sp1Gender: 'male' | 'female';
+  sp2Gender?: 'male' | 'female';
+  prefer: (gender: 'male' | 'female') => V | undefined;
+}): { voice1?: V; voice2?: V } {
+  const { voices, sp1Gender, sp2Gender, prefer } = params;
+  const voice1 = prefer(sp1Gender);
+  if (!sp2Gender) return { voice1 };
+  if (sp1Gender !== sp2Gender || !voice1) return { voice1, voice2: prefer(sp2Gender) };
+  const candidates = voices.filter(
+    (v) =>
+      v.id !== voice1.id &&
+      v.gender === sp2Gender &&
+      v.category !== 'cartoon' &&
+      !isPersistentVoiceId(v.id)
+  );
+  return {
+    voice1,
+    voice2: candidates.find((v) => v.baseVoice !== voice1.baseVoice) || candidates[0],
+  };
+}
+
 export function isPersistentVoiceId(voiceId?: string | null): boolean {
   return /^voice_[a-z0-9_-]+$/i.test(String(voiceId || '').trim());
 }

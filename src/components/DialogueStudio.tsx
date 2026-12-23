@@ -88,6 +88,7 @@ import {
   validateReadyMasterWav,
   validateVoiceLockSpeakerPair,
   applyVoiceLockToggleToSpeakersAndTurns,
+  assignDistinctSpeakerVoices,
   resolveVoicesForImportedScript,
   computeShortTurnInfo,
   applyVideoMetadataDuration,
@@ -108,6 +109,7 @@ import {
   planSubBlockCacheExecution,
   type CachedDialogueSubBlock,
 } from '../utils/dubbingSubBlockCache';
+import { planVoiceLockChunks } from '../utils/voiceLockChunks';
 import { SUB_BLOCK_MAX_TURNS, SUB_BLOCK_MAX_SEC } from '../utils/dubbingLimits';
 import {
   DEFAULT_BASE_STYLE_FEMALE,
@@ -543,6 +545,48 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     }
   };
 
+  /**
+   * После разбора видео: разные голоса разным спикерам, а для пары «мужчина + женщина»
+   * сразу включается Voice Lock без эмоций (так голос держится стабильнее всего).
+   * Для двух спикеров одного пола Voice Lock не включается сам: второго постоянного голоса нет.
+   */
+  const assignVoicesForDetectedSpeakers = (
+    gender1: 'male' | 'female',
+    gender2: 'male' | 'female' | undefined,
+    speakersCount: number,
+    detectedTurns: DialogueTurn[]
+  ) => {
+    const { voice1, voice2 } = assignDistinctSpeakerVoices({
+      voices,
+      sp1Gender: gender1,
+      sp2Gender: gender2,
+      prefer: (gender) =>
+        gender === 'female'
+          ? voices.find((v) => v.id === 'aziza' || v.baseVoice === 'Kore' || v.gender === 'female')
+          : voices.find((v) => v.isReplicatedVoice || v.id.includes('17raj9')) ||
+            voices.find((v) => v.gender === 'male'),
+    });
+    if (speakersCount === 2 && gender2 && gender1 !== gender2) {
+      const applied = applyVoiceLockToggleToSpeakersAndTurns({
+        enabled: true,
+        speaker1Gender: gender1,
+        speaker2Gender: gender2,
+        speaker1VoiceId: voice1?.id || '',
+        speaker2VoiceId: voice2?.id || '',
+        turns: detectedTurns,
+      });
+      setVoiceLockMode(true);
+      setUseDeliveryEmotions(false);
+      setSpeaker1VoiceId(applied.speaker1VoiceId);
+      setSpeaker2VoiceId(applied.speaker2VoiceId);
+      setTurns(applied.turns);
+      return;
+    }
+    setVoiceLockMode(false);
+    if (voice1) setSpeaker1VoiceId(voice1.id);
+    if (voice2) setSpeaker2VoiceId(voice2.id);
+  };
+
   // Extra speakers (HOST_3, HOST_4...) when storyboard has >2 speakers
   const [extraSpeakers, setExtraSpeakers] = useState<
     Array<{
@@ -881,13 +925,19 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     const uniqueSpeakers = new Set(turns.map((t) => t.speakerId || 'HOST_1'));
     if (voiceLockMode) {
       const speakerTrackCount = Math.min(2, Math.max(1, uniqueSpeakers.size));
+      let chunkCalls = 0;
+      for (const spId of uniqueSpeakers) {
+        chunkCalls += planVoiceLockChunks(
+          turns.filter((t) => (t.speakerId || 'HOST_1') === spId).map((t) => t.text || '')
+        ).length;
+      }
       return {
         blocks: 1,
-        subBlocks: 1,
-        baseTtsCalls: speakerTrackCount,
+        subBlocks: chunkCalls,
+        baseTtsCalls: chunkCalls,
         transcribeCalls: speakerTrackCount,
-        retryBufferCalls: 0,
-        estimatedCalls: speakerTrackCount,
+        retryBufferCalls: chunkCalls * 2,
+        estimatedCalls: chunkCalls,
         modeLabel: 'VL' as 'A' | 'B' | 'VL',
       };
     }
@@ -2280,13 +2330,6 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
             setSpeaker1Name(sp1.name);
             setSpeaker1Gender(sp1.gender === 'male' ? 'male' : 'female');
             if (sp1.description) setSpeaker1Role(sp1.description.slice(0, 60));
-            if (sp1.gender === 'female') {
-              const femVoice = voices.find((v) => v.id === 'aziza' || v.baseVoice === 'Kore' || v.gender === 'female');
-              if (femVoice) setSpeaker1VoiceId(femVoice.id);
-            } else {
-              const maleVoice = voices.find((v) => v.isReplicatedVoice || v.id.includes('17raj9')) || voices.find((v) => v.gender === 'male');
-              if (maleVoice) setSpeaker1VoiceId(maleVoice.id);
-            }
           }
           setIsImportedScript(false);
 
@@ -2294,13 +2337,14 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
             setSpeaker2Name(sp2.name);
             if (sp2.description) setSpeaker2Role(sp2.description.slice(0, 60));
             setSpeaker2Gender(sp2.gender === 'female' ? 'female' : 'male');
-            if (sp2.gender === 'male') {
-              const clonedVoice = voices.find((v) => v.isReplicatedVoice || v.id.includes('17raj9')) || voices.find((v) => v.gender === 'male');
-              if (clonedVoice) setSpeaker2VoiceId(clonedVoice.id);
-            } else {
-              const femVoice = voices.find((v) => v.id === 'aziza' || v.baseVoice === 'Kore' || v.gender === 'female');
-              if (femVoice) setSpeaker2VoiceId(femVoice.id);
-            }
+          }
+          if (sp1) {
+            assignVoicesForDetectedSpeakers(
+              sp1.gender === 'male' ? 'male' : 'female',
+              sp2 ? (sp2.gender === 'female' ? 'female' : 'male') : undefined,
+              data.speakers.length,
+              data.turns
+            );
           }
 
           if (data.speakers.length > 2) {
@@ -2595,34 +2639,22 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
               if (sp1) {
                 setSpeaker1Name(sp1.name || (sp1.gender === 'female' ? 'Девушка (Ж)' : 'Мужчина (М)'));
                 if (sp1.description) setSpeaker1Role(sp1.description.slice(0, 60));
-                if (sp1.gender === 'female') {
-                  const femVoice = voices.find(
-                    (v) => v.id === 'aziza' || v.baseVoice === 'Kore' || v.gender === 'female'
-                  );
-                  if (femVoice) setSpeaker1VoiceId(femVoice.id);
-                } else {
-                  const maleVoice =
-                    voices.find((v) => v.isReplicatedVoice || v.id.includes('17raj9')) ||
-                    voices.find((v) => v.gender === 'male');
-                  if (maleVoice) setSpeaker1VoiceId(maleVoice.id);
-                }
+                setSpeaker1Gender(sp1.gender === 'female' ? 'female' : 'male');
               }
 
               if (sp2) {
                 setSpeaker2Name(sp2.name || (sp2.gender === 'female' ? 'Девушка (Ж)' : 'Мужчина (М)'));
                 if (sp2.description) setSpeaker2Role(sp2.description.slice(0, 60));
                 setSpeaker2Gender(sp2.gender === 'female' ? 'female' : 'male');
-                if (sp2.gender === 'male') {
-                  const clonedVoice =
-                    voices.find((v) => v.isReplicatedVoice || v.id.includes('17raj9')) ||
-                    voices.find((v) => v.gender === 'male');
-                  if (clonedVoice) setSpeaker2VoiceId(clonedVoice.id);
-                } else {
-                  const femVoice = voices.find(
-                    (v) => v.id === 'aziza' || v.baseVoice === 'Kore' || v.gender === 'female'
-                  );
-                  if (femVoice) setSpeaker2VoiceId(femVoice.id);
-                }
+              }
+
+              if (sp1) {
+                assignVoicesForDetectedSpeakers(
+                  sp1.gender === 'female' ? 'female' : 'male',
+                  sp2 ? (sp2.gender === 'female' ? 'female' : 'male') : undefined,
+                  detectedSpeakers.length,
+                  turnsList
+                );
               }
 
               if (detectedSpeakers.length > 2) {
@@ -6047,7 +6079,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                       <span>Voice Lock — один голос на всё видео</span>
                     </span>
                     <span className="block text-[11px] text-[#0A5A62] font-medium mt-0.5">
-                      2 запроса TTS: один трек на каждого ведущего
+                      Озвучка короткими частями с проверкой: если голос изменился, часть переозвучивается
                     </span>
                     <span className="block text-[10.5px] text-[#5D594E] mt-0.5">
                       Автоматически выбирает постоянные голоса Voice Remix: Aziz Voice Lock M2 (voice_din40bswsfcy) и Veronika Voice Lock F1 (voice_jobdfz42xizz).
@@ -7242,14 +7274,14 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                     }`}
                     title={
                       voiceLockMode
-                        ? 'Режим Voice Lock: 2 запроса TTS (по одному непрерывному треку на каждого ведущего), без подблоков и без автопереключения голоса.'
+                        ? `Режим Voice Lock: около ${dubbingCallsForecast.baseTtsCalls} запросов TTS одним постоянным голосом на ведущего. Если голос в части изменился, она переозвучивается (не больше 2 раз).`
                         : `Подблоков (<=8 реплик / <=40с): ${dubbingCallsForecast.subBlocks}. Базово TTS: ${dubbingCallsForecast.baseTtsCalls} + лимит переделок ≤25% (+${dubbingCallsForecast.retryBufferCalls}) = до ${dubbingCallsForecast.estimatedCalls} выз. TTS; транскрипция: ~${dubbingCallsForecast.transcribeCalls} выз.`
                     }
                   >
                     {voiceLockMode
                       ? ttsQuota
-                        ? `🔒 2 запроса TTS: один трек на каждого ведущего · квота ${ttsQuota.remaining}/${ttsQuota.limit}`
-                        : '🔒 2 запроса TTS: один трек на каждого ведущего'
+                        ? `🔒 ~${dubbingCallsForecast.baseTtsCalls} TTS + повторы при смене голоса · квота ${ttsQuota.remaining}/${ttsQuota.limit}`
+                        : `🔒 ~${dubbingCallsForecast.baseTtsCalls} TTS + повторы при смене голоса`
                       : ttsQuota
                       ? dubbingCallsForecast.estimatedCalls > ttsQuota.remaining
                         ? `⚠ ${dubbingCallsForecast.subBlocks} подбл. · ~${dubbingCallsForecast.baseTtsCalls} TTS (≤+25% = ${dubbingCallsForecast.estimatedCalls}) + ${dubbingCallsForecast.transcribeCalls} транскр. · квота ${ttsQuota.remaining}/${ttsQuota.limit}`

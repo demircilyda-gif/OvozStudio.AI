@@ -58,8 +58,31 @@ import {
   validateStoredVoiceBeforeTts,
   type ValidatedStoredVoiceInfo,
 } from "./batchDialogueEngine.ts";
+import { planVoiceLockChunks } from "../../../src/utils/voiceLockChunks.ts";
+import {
+  computePitchAnchorHz,
+  evaluateChunkDrift,
+  parseIdentityVerdict,
+  type VoiceChunkPitch,
+} from "./voiceDriftGate.ts";
 
 export const VOICE_LOCK_PIPELINE_VERSION = "voice-lock-v1";
+/** Версия кэша для треков, собранных из коротких частей с проверкой тона */
+export const VOICE_LOCK_CHUNKED_PIPELINE_VERSION = "voice-lock-v2-chunked";
+/** Дополнительных дублей на одну часть, если голос ушёл от эталона */
+export const VOICE_LOCK_MAX_CHUNK_RETRIES = 2;
+const VOICE_LOCK_CHUNK_CONCURRENCY = 2;
+
+/** Откат на один длинный запрос на спикера: VOICE_LOCK_CHUNKED=0 */
+export function isVoiceLockChunkedEnabled(): boolean {
+  return process.env.VOICE_LOCK_CHUNKED !== "0";
+}
+
+function currentVoiceLockPipelineVersion(): string {
+  return isVoiceLockChunkedEnabled()
+    ? VOICE_LOCK_CHUNKED_PIPELINE_VERSION
+    : VOICE_LOCK_PIPELINE_VERSION;
+}
 export const VOICE_LOCK_MAX_SPEECH_SEC_PER_SPEAKER = 600;
 export const VOICE_LOCK_MAX_TOKENS_PER_SPEAKER = 7500;
 export const VOICE_LOCK_CACHE_DIR = path.resolve(process.cwd(), "data", "voice-lock-cache");
@@ -190,6 +213,8 @@ export interface VoiceLockSpeakerTrackReport {
   identityQa: VoiceLockIdentityQaResult;
   lostAudioGaps?: LostAudioGapReport[];
   clipRetranscriptionCallsUsed?: number;
+  /** Части трека и их отклонение от эталона (пусто в режиме одного запроса и из кэша) */
+  chunks?: VoiceLockChunkReport[];
 }
 
 export interface VoiceLockExecutionResult {
@@ -263,6 +288,20 @@ export interface VoiceLockFakeFault {
   overrideTurnDurationSecByIndex?: Record<number, number>;
   /** Test hook: explicitly override the heard text returned by suspect clip re-transcription */
   retranscribeOverrideByTurnIndex?: Record<number, string>;
+  /** Test hook: pitch multiplier of a chunk per attempt (attempt 0 = first take) */
+  chunkPitchMultiplier?: (chunkIndex: number, attempt: number) => number;
+}
+
+export interface VoiceLockChunkReport {
+  chunkIndex: number;
+  startTurnIndex: number;
+  endTurnIndex: number;
+  durationSec: number;
+  f0MedHz: number;
+  semitonesFromAnchor: number;
+  worstWindowSemitones: number;
+  attempts: number;
+  ok: boolean;
 }
 
 type VoiceLockFakeFaultInjector = (ctx: {
@@ -834,7 +873,7 @@ export function computeVoiceLockSpeakerCacheHash(params: {
   const cleanDict = normalizePronunciationDictionary(params.pronunciationDictionary || []);
   const payload = {
     cacheNamespace: "voice_lock_full_speaker_track",
-    pipelineVersion: params.pipelineVersion || VOICE_LOCK_PIPELINE_VERSION,
+    pipelineVersion: params.pipelineVersion || currentVoiceLockPipelineVersion(),
     voiceId: String(params.voiceId || "").trim(),
     voiceType: params.voiceType,
     identityVersion: String(params.identityVersion || "").trim(),
@@ -877,7 +916,7 @@ function loadCachedVoiceLockSpeakerTrack(
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<CachedVoiceLockSpeakerTrack>;
     if (
       parsed?.v !== 1 ||
-      parsed.pipelineVersion !== VOICE_LOCK_PIPELINE_VERSION ||
+      parsed.pipelineVersion !== currentVoiceLockPipelineVersion() ||
       parsed.cacheKey !== cacheKey ||
       parsed.voiceId !== expectedVoiceId ||
       parsed.identityVersion !== expectedIdentityVersion ||
@@ -1635,89 +1674,83 @@ IMPORTANT DISTINCTION:
 Return strictly JSON matching the schema with a concise Russian explanation in explanationRu.`,
   });
 
-  const resp = await ai.models.generateContent({
-    model: DUBBING_MODELS_CONFIG.audioAlignmentModel, // gemini-4-hydrogen
-    contents: [{ role: "user", parts }],
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          sameSpeakerBeginning: { type: Type.BOOLEAN },
-          sameSpeakerMiddle: { type: Type.BOOLEAN },
-          sameSpeakerEnd: { type: Type.BOOLEAN },
-          driftDetected: { type: Type.BOOLEAN },
-          confidence: { type: Type.NUMBER },
-          explanationRu: { type: Type.STRING },
-          windowResults: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                windowIndex: { type: Type.INTEGER },
-                sameSpeaker: { type: Type.BOOLEAN },
-                issueRu: { type: Type.STRING },
+  const askJudge = async () => {
+    const resp = await ai.models.generateContent({
+      model: DUBBING_MODELS_CONFIG.audioAlignmentModel, // gemini-4-hydrogen
+      contents: [{ role: "user", parts }],
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            sameSpeakerBeginning: { type: Type.BOOLEAN },
+            sameSpeakerMiddle: { type: Type.BOOLEAN },
+            sameSpeakerEnd: { type: Type.BOOLEAN },
+            driftDetected: { type: Type.BOOLEAN },
+            confidence: { type: Type.NUMBER },
+            explanationRu: { type: Type.STRING },
+            windowResults: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  windowIndex: { type: Type.INTEGER },
+                  sameSpeaker: { type: Type.BOOLEAN },
+                  issueRu: { type: Type.STRING },
+                },
+                required: ["windowIndex", "sameSpeaker"],
               },
-              required: ["windowIndex", "sameSpeaker"],
             },
           },
+          required: [
+            "sameSpeakerBeginning",
+            "sameSpeakerMiddle",
+            "sameSpeakerEnd",
+            "driftDetected",
+            "confidence",
+            "explanationRu",
+            "windowResults",
+          ],
         },
-        required: [
-          "sameSpeakerBeginning",
-          "sameSpeakerMiddle",
-          "sameSpeakerEnd",
-          "driftDetected",
-          "confidence",
-          "explanationRu",
-          "windowResults",
-        ],
       },
-    },
-  });
+    });
+    const rawText = String(resp.text || "{}")
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    return parseIdentityVerdict(JSON.parse(rawText), windowSpecs.length);
+  };
 
-  const rawText = String(resp.text || "{}")
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
-  const parsed = JSON.parse(rawText);
-
-  const sameSpeakerBeginning = Boolean(parsed.sameSpeakerBeginning);
-  const sameSpeakerMiddle = Boolean(parsed.sameSpeakerMiddle);
-  const sameSpeakerEnd = Boolean(parsed.sameSpeakerEnd);
-  const driftDetected = Boolean(parsed.driftDetected);
-  const confidence = Number.isFinite(Number(parsed.confidence))
-    ? Math.max(0, Math.min(1, Number(parsed.confidence)))
-    : 0;
-  const explanationRu = String(parsed.explanationRu || "").trim() || "Нет пояснения.";
-
-  const parsedWinMap = new Map<number, { sameSpeaker: boolean; issueRu?: string }>();
-  if (Array.isArray(parsed.windowResults)) {
-    for (const item of parsed.windowResults) {
-      const wi = Math.trunc(Number(item?.windowIndex));
-      if (Number.isFinite(wi) && wi >= 0 && wi < windowSpecs.length) {
-        parsedWinMap.set(wi, {
-          sameSpeaker: Boolean(item.sameSpeaker),
-          issueRu: typeof item.issueRu === "string" && item.issueRu.trim() ? item.issueRu.trim() : undefined,
-        });
-      }
-    }
+  let verdict = await askJudge();
+  if (verdict.missingWindows.length > 0) {
+    // Судья пропустил часть трека: один повтор, затем пропуск считается провалом
+    verdict = await askJudge();
   }
+  const {
+    sameSpeakerBeginning,
+    sameSpeakerMiddle,
+    sameSpeakerEnd,
+    driftDetected,
+    confidence,
+    passed,
+  } = verdict;
+  const explanationRu =
+    verdict.missingWindows.length > 0
+      ? `Проверены не все отрезки трека (нет ответа по ${verdict.missingWindows.length}). ${verdict.explanationRu}`
+      : verdict.explanationRu;
 
   const windowResults: VoiceLockIdentityWindowResult[] = windowSpecs.map((w) => {
-    const found = parsedWinMap.get(w.windowIndex);
+    const found = verdict.windows.get(w.windowIndex);
+    const issueRu = found ? found.issueRu : "Отрезок не проверен";
     return {
       windowIndex: w.windowIndex,
       startSec: w.startSec,
       endSec: w.endSec,
-      sameSpeaker: found ? found.sameSpeaker : true,
-      ...(found?.issueRu ? { issueRu: found.issueRu } : {}),
+      sameSpeaker: found?.sameSpeaker === true,
+      ...(issueRu ? { issueRu } : {}),
     };
   });
-
-  const allWindowsOk = windowResults.every((w) => w.sameSpeaker);
-  const passed =
-    sameSpeakerBeginning && sameSpeakerMiddle && sameSpeakerEnd && !driftDetected && allWindowsOk;
 
   return {
     identityQa: {
@@ -1982,7 +2015,7 @@ export async function validateVoiceLockPreflight(
         style: preparedStyles[i],
       })),
       pronunciationDictionary: cleanDict,
-      pipelineVersion: VOICE_LOCK_PIPELINE_VERSION,
+      pipelineVersion: currentVoiceLockPipelineVersion(),
     });
 
     jobs.push({
@@ -2008,6 +2041,195 @@ export async function validateVoiceLockPreflight(
     bypassCache,
     onlySpeakerId,
     jobs,
+  };
+}
+
+/** Измеряет F0 части целиком и по окнам ~15–20 с. */
+export function measureChunkPitch(pcm: Buffer, gender: "male" | "female"): VoiceChunkPitch {
+  const durSec = pcm.length / PCM_BYTES_PER_SEC;
+  const f0 = (buf: Buffer) =>
+    analyzeVoiceLockSegmentAcoustics(buf, gender, "chunk", 0, buf.length / PCM_BYTES_PER_SEC).f0MedHz;
+  const count = Math.max(1, Math.round(durSec / 17));
+  const winSec = durSec / count;
+  const windows =
+    count > 1
+      ? Array.from({ length: count }, (_, i) => ({
+          f0Hz: f0(extractPcmWindowSec(pcm, i * winSec, (i + 1) * winSec)),
+          durSec: winSec,
+        }))
+      : [];
+  return { f0Hz: f0(pcm), durSec, windows };
+}
+
+function isTransientTtsError(err: any): boolean {
+  const status = Number(err?.status ?? err?.statusCode ?? err?.code);
+  return (status >= 500 && status < 600) || Boolean(err?.emptyTtsAudio);
+}
+
+/**
+ * Озвучивает трек спикера короткими частями одним и тем же voice_... ID.
+ * Эталон — тон, который звучит большую часть трека. Часть, ушедшая от эталона, переозвучивается
+ * до VOICE_LOCK_MAX_CHUNK_RETRIES раз; остаётся ближайший к эталону дубль, а если порог так и
+ * не пройден, часть помечается ok=false (без скрытой замены голоса).
+ */
+async function synthesizeSpeakerTrackInChunks(
+  ai: GoogleGenAI,
+  params: {
+    job: PreparedVoiceLockSpeakerJob;
+    voiceConfig: any;
+    gender: "male" | "female";
+    fakeFault: VoiceLockFakeFault | null;
+    onTtsCall: () => void;
+    onProgress: (progress: number, statusTextRu: string) => void;
+  }
+): Promise<{ rawPcm: Buffer; chunks: VoiceLockChunkReport[] }> {
+  const { job, voiceConfig, gender, fakeFault, onTtsCall, onProgress } = params;
+  const ranges = planVoiceLockChunks(job.preparedTexts);
+
+  const requestChunk = async (chunkIndex: number, attempt: number): Promise<Buffer> => {
+    const { start, end } = ranges[chunkIndex];
+    const parts = job.preparedTexts.slice(start, end).map((text, k) => ({
+      text,
+      speechMetadata: { style: job.preparedStyles[start + k] },
+    }));
+    emitTtsPayloadObservation({
+      channel: "google_voice_lock",
+      voiceConfig,
+      usedMultiSpeaker: false,
+      speakerId: job.speakerId,
+      voiceId: job.voiceId,
+      voiceType: job.voiceType,
+      identityVersion: job.identityVersion,
+      parts: parts.map((p) => ({ text: p.text, style: p.speechMetadata.style })),
+    });
+
+    if (isFakeDubbingTtsEnabled()) {
+      onTtsCall();
+      // 320 Гц — тот же тон, что у generateSyntheticBlockPcm в точечной перегенерации
+      const freq =
+        320 *
+        (fakeFault?.chunkPitchMultiplier?.(chunkIndex, attempt) ?? 1);
+      const gap = Buffer.alloc(Math.round(0.45 * PCM_SAMPLE_RATE) * 2);
+      return Buffer.concat(
+        parts.flatMap((p, k) => {
+          const expSec = Math.max(0.35, Math.max(1, countSyllables(p.text)) / 4.8);
+          const explicit = fakeFault?.overrideTurnDurationSecByIndex?.[start + k];
+          const ratio = fakeFault?.fastCompleteTurnByIndex?.[start + k];
+          const dur = explicit || (ratio ? Math.max(0.35, expSec * ratio) : expSec);
+          const tone = generateSyntheticTurnPcm(dur, freq);
+          return k === 0 ? [tone] : [gap, tone];
+        })
+      );
+    }
+
+    const resp = await ai.models.generateContent({
+      model: DUBBING_MODELS_CONFIG.ttsDubbingModel,
+      contents: [{ role: "user", parts: parts as any }],
+      config: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig } },
+    });
+    onTtsCall();
+    recordGoogleTtsCalls(1);
+    const audioParts = (resp.candidates?.[0]?.content?.parts || []).filter(
+      (p: any) => typeof p?.inlineData?.data === "string"
+    );
+    if (audioParts.length === 0) {
+      throw Object.assign(
+        new Error(
+          `Gemini TTS вернул пустое аудио для спикера «${job.speaker.speakerName}» (${job.voiceId}), часть ${chunkIndex + 1}/${ranges.length}.`
+        ),
+        { emptyTtsAudio: true }
+      );
+    }
+    const pause = Buffer.alloc(Math.floor(PCM_SAMPLE_RATE * 0.3) * 2);
+    return Buffer.concat(
+      audioParts.flatMap((ap: any, k: number) => {
+        const pcm = decodeAudioBytesToPcm24kMono(
+          Buffer.from(ap.inlineData.data, "base64"),
+          ap.inlineData.mimeType
+        );
+        return k === 0 ? [pcm] : [pause, pcm];
+      })
+    );
+  };
+
+  type Take = { pcm: Buffer; pitch: VoiceChunkPitch; attempts: number };
+  const takes: Take[] = new Array(ranges.length);
+  let done = 0;
+  let next = 0;
+  let aborted = false;
+  const worker = async () => {
+    while (!aborted && next < ranges.length) {
+      const ci = next++;
+      try {
+        let pcm: Buffer;
+        try {
+          pcm = await requestChunk(ci, 0);
+        } catch (err) {
+          if (!isTransientTtsError(err)) throw err;
+          pcm = await requestChunk(ci, 0);
+        }
+        takes[ci] = { pcm, pitch: measureChunkPitch(pcm, gender), attempts: 1 };
+      } catch (err) {
+        aborted = true; // не тратить квоту на остальные части: без этой трек всё равно не собрать
+        throw err;
+      }
+      done += 1;
+      onProgress(
+        25 + Math.round((done / ranges.length) * 25),
+        `Озвучено частей: ${done} из ${ranges.length}`
+      );
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(VOICE_LOCK_CHUNK_CONCURRENCY, ranges.length) }, worker)
+  );
+
+  const anchorHz = computePitchAnchorHz(
+    takes.flatMap((t) => (t.pitch.windows.length > 0 ? t.pitch.windows : [t.pitch]))
+  );
+
+  const chunks: VoiceLockChunkReport[] = [];
+  for (let ci = 0; ci < takes.length; ci++) {
+    let best = takes[ci];
+    let verdict = evaluateChunkDrift(best.pitch, anchorHz);
+    let attempts = 1;
+    while (!verdict.ok && attempts <= VOICE_LOCK_MAX_CHUNK_RETRIES) {
+      onProgress(52, `Голос изменился в части ${ci + 1} из ${takes.length}, переозвучиваю…`);
+      let pcm: Buffer;
+      try {
+        pcm = await requestChunk(ci, attempts);
+      } catch (err: any) {
+        // Дубль не получился (например, квота): остаётся лучший из уже готовых, часть будет помечена
+        console.warn(`[VOICE LOCK] retake of chunk ${ci + 1} failed:`, err?.message || err);
+        break;
+      }
+      attempts += 1;
+      const pitch = measureChunkPitch(pcm, gender);
+      const v = evaluateChunkDrift(pitch, anchorHz);
+      // Дубль без измеримого тона не может подтвердить голос
+      if (pitch.f0Hz > 0 && v.score < verdict.score) {
+        best = { pcm, pitch, attempts };
+        verdict = v;
+      }
+    }
+    takes[ci] = best;
+    chunks.push({
+      chunkIndex: ci,
+      startTurnIndex: ranges[ci].start,
+      endTurnIndex: ranges[ci].end,
+      durationSec: Math.round(best.pitch.durSec * 100) / 100,
+      f0MedHz: best.pitch.f0Hz,
+      semitonesFromAnchor: verdict.chunkSemitones,
+      worstWindowSemitones: verdict.worstWindowSemitones,
+      attempts,
+      ok: verdict.ok,
+    });
+  }
+
+  const joinGap = Buffer.alloc(Math.round(0.45 * PCM_SAMPLE_RATE) * 2);
+  return {
+    rawPcm: Buffer.concat(takes.flatMap((t, i) => (i === 0 ? [t.pcm] : [joinGap, t.pcm]))),
+    chunks,
   };
 }
 
@@ -2179,7 +2401,7 @@ export async function executePreparedVoiceLockPlan(
           },
         }));
 
-        emitTtsPayloadObservation({
+        if (!isVoiceLockChunkedEnabled()) emitTtsPayloadObservation({
           channel: "google_voice_lock",
           voiceConfig,
           usedMultiSpeaker: false,
@@ -2194,17 +2416,34 @@ export async function executePreparedVoiceLockPlan(
         });
 
         emitProgress(
-          makeProgress("tts", 25, `Озвучка трека (${job.turns.length} реплик, 1 запрос TTS)…`)
+          makeProgress("tts", 25, `Озвучка трека (${job.turns.length} реплик)…`)
         );
 
         if (fakeFault?.throwError) {
           throw new Error(fakeFault.throwError);
         }
 
-        // Execute EXACTLY ONE TTS call for this speaker (NO retries, NO fallback, NO kie.ai!)
+        // Короткие части одним voice_... с проверкой тона; при VOICE_LOCK_CHUNKED=0 — один запрос на спикера.
+        // Подмены голоса и kie.ai нет ни в одном режиме.
         let rawPcm: Buffer;
+        let chunkReports: VoiceLockChunkReport[] = [];
         const tTtsStart = Date.now();
-        if (isFakeDubbingTtsEnabled()) {
+        if (isVoiceLockChunkedEnabled()) {
+          const track = await synthesizeSpeakerTrackInChunks(ai, {
+            job,
+            voiceConfig,
+            gender,
+            fakeFault,
+            onTtsCall: () => {
+              spTtsCalls += 1;
+            },
+            onProgress: (progress, text) =>
+              emitProgress(makeProgress("tts", progress, text, { ttsCallsUsed: spTtsCalls })),
+          });
+          rawPcm = track.rawPcm;
+          chunkReports = track.chunks;
+          spProvider = isFakeDubbingTtsEnabled() ? "fake" : "google";
+        } else if (isFakeDubbingTtsEnabled()) {
           const freq = gender === "female" ? 235 : 135;
           const fakeBlock = generateSyntheticBlockPcm(
             job.preparedTexts.map((txt, idx) => {
@@ -2314,6 +2553,19 @@ export async function executePreparedVoiceLockPlan(
         const trackFailureReasons: string[] = [];
         if (aligned.error) {
           trackFailureReasons.push(aligned.error);
+        }
+        const driftReasonByTurn = new Map<number, string>();
+        for (const c of chunkReports) {
+          if (c.ok) continue;
+          const worst =
+            Math.abs(c.worstWindowSemitones) > Math.abs(c.semitonesFromAnchor)
+              ? c.worstWindowSemitones
+              : c.semitonesFromAnchor;
+          const reason = `голос отличается от остального трека (${worst > 0 ? "+" : ""}${worst.toFixed(1)} пт, дублей: ${c.attempts})`;
+          trackFailureReasons.push(
+            `voice_drift (реплики ${c.startTurnIndex + 1}–${c.endTurnIndex} спикера): ${reason}`
+          );
+          for (let i = c.startTurnIndex; i < c.endTurnIndex; i++) driftReasonByTurn.set(i, reason);
         }
 
         for (let i = 0; i < job.turns.length; i++) {
@@ -2473,8 +2725,11 @@ export async function executePreparedVoiceLockPlan(
             lufsBefore: leveled[i]?.lufsBefore ?? null,
             lufsAfter: leveled[i]?.lufsAfter ?? null,
             truePeakAfterDbfs: leveled[i]?.truePeakAfterDbfs ?? null,
-            listenFlag: outlier?.listenFlag ?? false,
-            listenReasons: outlier?.listenReasons ?? [],
+            listenFlag: (outlier?.listenFlag ?? false) || driftReasonByTurn.has(i),
+            listenReasons: [
+              ...(driftReasonByTurn.has(i) ? [driftReasonByTurn.get(i)!] : []),
+              ...(outlier?.listenReasons ?? []),
+            ],
             acousticMetrics: outlier?.metrics,
           };
         });
@@ -2515,7 +2770,7 @@ export async function executePreparedVoiceLockPlan(
         if (!bypassCache && trackStatus === "ok") {
           saveCachedVoiceLockSpeakerTrack({
             v: 1,
-            pipelineVersion: VOICE_LOCK_PIPELINE_VERSION,
+            pipelineVersion: currentVoiceLockPipelineVersion(),
             cacheKey: job.cacheKey,
             voiceId: job.voiceId,
             voiceType: job.voiceType,
@@ -2588,6 +2843,7 @@ export async function executePreparedVoiceLockPlan(
             identityQa: idQaRes.identityQa,
             lostAudioGaps: aligned.lostAudioGaps || [],
             clipRetranscriptionCallsUsed: spClipRetransCalls,
+            chunks: chunkReports,
           },
           clipsByGlobalIndex,
           ttsCallsUsed: spTtsCalls,
@@ -3111,13 +3367,13 @@ Return strictly JSON with one item per turnId.`,
     const id = String(item?.turnId || "").trim();
     if (!id) continue;
     perTurnOk.set(id, {
-      ok: Boolean(item.matchesSpeaker),
+      ok: item.matchesSpeaker === true,
       reasonRu: typeof item.reasonRu === "string" ? item.reasonRu.trim() : undefined,
     });
   }
   for (const c of newClips) {
     if (!perTurnOk.has(c.turnId)) {
-      perTurnOk.set(c.turnId, { ok: true });
+      perTurnOk.set(c.turnId, { ok: false, reasonRu: "Проверка голоса не вернула ответ по этой реплике" });
     }
   }
   return { usedApiCall: true, perTurnOk };
