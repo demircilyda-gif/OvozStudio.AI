@@ -643,6 +643,9 @@ function getShohruxReplicatedSampleBase64(): string | null {
  */
 const exhaustedTtsModelsUntil = new Map<string, number>();
 
+// Model for live operator calls; set LIVE_CALL_MODEL=gemini-3.8-live to roll back
+const LIVE_CALL_MODEL = process.env.LIVE_CALL_MODEL || "gemini-live-1";
+
 async function synthesizeViaGeminiLivePcm(
   text: string,
   voiceName: string,
@@ -674,6 +677,8 @@ async function synthesizeViaGeminiLivePcm(
               responseModalities: [Modality.AUDIO],
               speechConfig: {
                 voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+                // Without languageCode prebuilt voices default to en-US; 2.5 native audio models don't accept it
+                ...(liveModel.startsWith("gemini-2.5") ? {} : { languageCode: "uz" }),
               },
               systemInstruction: {
                 parts: [
@@ -10430,12 +10435,16 @@ Muloqot tili: ${language === "ru" ? "Rus tili (естественный живо
           },
         };
 
-        // Connect to Gemini 3.8 Live API with verified prebuilt voice & 220ms ultra-fast VAD
+        // Connect to Gemini Live API with verified prebuilt voice & 220ms ultra-fast VAD
         try {
-          const voiceConfig = { prebuiltVoiceConfig: { voiceName: liveVoice } };
+          // languageCode is required: without it prebuilt voices default to en-US and speak Uzbek with an accent
+          const speechConfig = {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: liveVoice } },
+            languageCode: language === "ru" ? "ru" : "uz",
+          };
           const liveConfig: any = {
             responseModalities: [Modality.AUDIO],
-            speechConfig: { voiceConfig },
+            speechConfig,
             systemInstruction,
             inputAudioTranscription: {},
             outputAudioTranscription: {},
@@ -10485,7 +10494,7 @@ Muloqot tili: ${language === "ru" ? "Rus tili (естественный живо
           const startLiveSession = async (cfg: any, keyToUse: string) => {
             const clientForLive = getGeminiClient(keyToUse);
             return await clientForLive.live.connect({
-              model: "gemini-3.8-live",
+              model: LIVE_CALL_MODEL,
               config: cfg,
               callbacks: {
                 onmessage: (msg: any) => {
@@ -10617,7 +10626,7 @@ Muloqot tili: ${language === "ru" ? "Rus tili (естественный живо
                     didRetryCompatConfig = true;
                     const minimalConfig: any = {
                       responseModalities: [Modality.AUDIO],
-                      speechConfig: { voiceConfig },
+                      speechConfig,
                       systemInstruction,
                       inputAudioTranscription: {},
                       outputAudioTranscription: {},
@@ -10744,7 +10753,7 @@ Muloqot tili: ${language === "ru" ? "Rus tili (естественный живо
               clientWs.send(
                 JSON.stringify({
                   type: "error",
-                  error: errMsg || "Failed to connect to Gemini 3.8 Live API",
+                  error: errMsg || "Failed to connect to Gemini Live API",
                 })
               );
             }

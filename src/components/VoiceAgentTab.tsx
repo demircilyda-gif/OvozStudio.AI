@@ -218,7 +218,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
       ? userClonedVoiceId
       : 'voice_17raj9ewke3g';
 
-  // Call Engine Mode: 'live' = Gemini 3.8 Live API WebSocket (~0.3s, 5 official voices), 'cloned' = Custom Cloned Voice via Gemini 3.8 Flash TTS
+  // Call Engine Mode: 'live' = Gemini Live 1 API WebSocket (~0.3s, 5 official voices), 'cloned' = Custom Cloned Voice via Gemini 3.8 Flash TTS
   const [callMode, setCallMode] = useState<'live' | 'cloned'>('live');
   const [selectedPersona, setSelectedPersona] = useState<AgentPersonaType>('supertaxi_ivr');
   const [callTopic, setCallTopic] = useState<string>("Assalomu alaykum, Skverga mashina yuboring (Amir Temur xiyoboni)");
@@ -1174,10 +1174,10 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
               logGeneration(
                 'agent_call',
                 isSuperTaxiCall
-                  ? 'SuperTaksi IVR Live Call (0-Token WAV + gemini-3.8-live)'
+                  ? 'SuperTaksi IVR Live Call (0-Token WAV + gemini-live-1)'
                   : isRealEstateCall
-                  ? 'Toshkent Rieltor Live Call (0-Token WAV + gemini-3.8-live)'
-                  : 'AI Live Call (gemini-3.8-live)',
+                  ? 'Toshkent Rieltor Live Call (0-Token WAV + gemini-live-1)'
+                  : 'AI Live Call (gemini-live-1)',
                 1
               ).catch(() => {});
 
@@ -1489,8 +1489,8 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
               if (isAdmin) {
                 setCallErrorMessage(
                   lang === 'uz'
-                    ? "Gemini API kaliti muddati tugagan. Realtime API (gemini-3.8-live) ishlashi uchun yangi kalit kiriting."
-                    : "Срок действия Gemini API ключа истёк. Введите новый ключ для работы Realtime API (gemini-3.8-live)."
+                    ? "Gemini API kaliti muddati tugagan. Realtime API (gemini-live-1) ishlashi uchun yangi kalit kiriting."
+                    : "Срок действия Gemini API ключа истёк. Введите новый ключ для работы Realtime API (gemini-live-1)."
                 );
                 window.dispatchEvent(new CustomEvent('open-api-key-modal'));
               } else {
@@ -1536,7 +1536,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
       }
     };
 
-    // SuperTaxi IVR strictly uses Gemini 3.8 Live API
+    // SuperTaxi IVR strictly uses Gemini Live 1 API
     if (selectedPersona === 'supertaxi_ivr' || callMode === 'live') {
       if (selectedPersona === 'supertaxi_ivr' && callMode !== 'live') {
         setCallMode('live');
@@ -1712,8 +1712,8 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
     supertaxi_ivr: {
       titleUz: '🚕 SuperTaksi IVR Dispetcheri (15–20s, O\'zbekcha)',
       titleRu: '🚕 SuperTaksi IVR Оператор (15–20с, Узбекский)',
-      descUz: '0 tokenlik WAV salomlashuv + Gemini 3.8 Live API. Mijozdan manzil/mo\'ljalni qabul qiladi, haydovchi qo\'ng\'iroq qilishini aytib, avtomatik ravishda xayrlashadi (15-20s).',
-      descRu: '0-токен WAV приветствие + Gemini 3.8 Live API. Принимает адрес/ориентир на узбекском языке, назначает водителя и автоматически завершает звонок за 15-20 сек.',
+      descUz: '0 tokenlik WAV salomlashuv + Gemini Live 1 API. Mijozdan manzil/mo\'ljalni qabul qiladi, haydovchi qo\'ng\'iroq qilishini aytib, avtomatik ravishda xayrlashadi (15-20s).',
+      descRu: '0-токен WAV приветствие + Gemini Live 1 API. Принимает адрес/ориентир на узбекском языке, назначает водителя и автоматически завершает звонок за 15-20 сек.',
       badge: '15-20s IVR • 0 Token Salom',
       icon: Navigation,
     },
@@ -3025,8 +3025,8 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                     <div className="flex items-center justify-between text-xs text-[#5D594E]">
                       <p>
                         {lang === 'uz'
-                          ? "⚡ Google Gemini 3.8 Live API (WebSocket) — 0.3 soniyada javob qaytaruvchi 5 ta rasmiy neyron ovoz (gapni bo'lish imkoniyati bilan):"
-                          : "⚡ Google Gemini 3.8 Live API (WebSocket) — ультрабыстрый живой эфир (~0.3 сек) с 5 официальными нейронными голосами Google и поддержкой перебивания:"}
+                          ? "⚡ Google Gemini Live 1 API (WebSocket) — 0.3 soniyada javob qaytaruvchi 5 ta rasmiy neyron ovoz (gapni bo'lish imkoniyati bilan):"
+                          : "⚡ Google Gemini Live 1 API (WebSocket) — ультрабыстрый живой эфир (~0.3 сек) с 5 официальными нейронными голосами Google и поддержкой перебивания:"}
                       </p>
                     </div>
 
