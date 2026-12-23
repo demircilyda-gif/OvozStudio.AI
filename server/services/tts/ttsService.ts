@@ -915,60 +915,107 @@ export function calculateTtsCreditsForDuration(durationSeconds: number): number 
   return Math.max(1, Math.ceil(Math.max(1, durationSeconds) / 60));
 }
 
-export function isTtsRequestCached(params: {
+interface TtsCacheRequest {
   text: string;
   voiceId: string;
   characterVoiceId?: string;
   language: TtsLanguage;
   preset: TtsPreset;
   speed: number;
+  ownerUid: string;
+  replicatedVoiceConfig?: any;
   directorStyle?: string;
   segments?: TtsDirectorSegment[];
-}): boolean {
+}
+
+/** Everything that defines the resulting audio, plus the cache key. Used by both the credit pre-check and synthesis. */
+export function resolveTtsRequest(params: TtsCacheRequest) {
   const rawInput = (params.text || "").trim().slice(0, TTS_MODELS_CONFIG.maxTextChars);
-  if (!rawInput) return false;
   const clampedSpeed = Math.max(
     TTS_MODELS_CONFIG.minSpeed,
     Math.min(TTS_MODELS_CONFIG.maxSpeed, Number(params.speed) || TTS_MODELS_CONFIG.defaultSpeed)
   );
-  const normalizedText =
-    params.language === "uz"
-      ? normalizeUzbekSpeech(rawInput, { decimalStyle: "butun" })
-      : canonicalizeTimedPauseTags(normalizeUzbekApostrophes(rawInput));
 
+  // Резолвим мультяшного персонажа из каталога (поддерживаем как явный characterVoiceId, так и выбор в списке голосов)
   const charVoice = getCharacterVoiceById(params.characterVoiceId || params.voiceId);
-  const effectiveVoiceId = charVoice
+  const resolvedVoiceId = charVoice
     ? charVoice.voiceId || charVoice.baseVoice || "Leda"
-    : params.voiceId || "charon-history";
-  const effectivePitch = charVoice ? clampPitchSemitones(charVoice.pitchSemitones) : 0;
+    : params.voiceId;
+  const effectivePitchSemitones = charVoice ? clampPitchSemitones(charVoice.pitchSemitones) : 0;
+  const effectiveReplicatedConfig = charVoice ? undefined : params.replicatedVoiceConfig;
+
+  const normalizeText = (text: string) =>
+    params.language === "uz"
+      ? normalizeUzbekSpeech(text, { decimalStyle: "butun" })
+      : canonicalizeTimedPauseTags(normalizeUzbekApostrophes(text));
+  const normalizedText = normalizeText(rawInput);
+
+  const cleanDirectorStyle = sanitizeStyleForGooglePolicy(
+    String(params.directorStyle || "").trim()
+  );
+  const cleanSegments: TtsDirectorSegment[] = Array.isArray(params.segments)
+    ? params.segments
+        .map((s) => ({
+          timecode: s?.timecode ? String(s.timecode).trim() : undefined,
+          style: sanitizeStyleForGooglePolicy(String(s?.style || cleanDirectorStyle || "").trim()),
+          text: normalizeText(String(s?.text || "").trim()),
+        }))
+        .filter((s) => s.text.length > 0)
+    : [];
 
   const cacheKey = crypto
     .createHash("sha256")
     .update(
       JSON.stringify({
-        v: 4,
+        v: 5,
         text: normalizedText,
-        voiceId: effectiveVoiceId,
+        voiceId: resolvedVoiceId,
+        // Different voice samples can share one voiceId such as "user-replicated"
+        voiceSample: effectiveReplicatedConfig || null,
         characterVoiceId: charVoice?.id || "",
-        pitchSemitones: effectivePitch,
-        language: params.language || "uz",
-        preset: params.preset || "auto",
+        pitchSemitones: effectivePitchSemitones,
+        language: params.language,
+        preset: params.preset,
         speed: clampedSpeed.toFixed(2),
-        directorStyle: sanitizeStyleForGooglePolicy((params.directorStyle || "").trim()),
-        segments: Array.isArray(params.segments)
-          ? params.segments.map((s) => ({
-              style: sanitizeStyleForGooglePolicy(s.style || ""),
-              text: s.text,
-            }))
-          : [],
+        directorStyle: cleanDirectorStyle,
+        segments: cleanSegments.map((s) => ({ style: s.style, text: s.text })),
       })
     )
     .digest("hex");
 
-  const index = loadTtsIndex();
-  return Object.values(index).some(
-    (rec) => rec.cacheKey === cacheKey && fs.existsSync(rec.wavPath) && fs.existsSync(rec.mp3Path)
+  return {
+    rawInput,
+    clampedSpeed,
+    charVoice,
+    resolvedVoiceId,
+    effectivePitchSemitones,
+    effectiveReplicatedConfig,
+    normalizedText,
+    cleanDirectorStyle,
+    cleanSegments,
+    cacheKey,
+  };
+}
+
+/** Finds a cached recording of this owner only: audio files can be opened only by their owner. */
+export function findCachedTtsRecord(
+  index: Record<string, StoredTtsRecord>,
+  cacheKey: string,
+  ownerUid: string
+): StoredTtsRecord | undefined {
+  if (!ownerUid) return undefined;
+  return Object.values(index).find(
+    (rec) =>
+      rec.ownerUid === ownerUid &&
+      rec.cacheKey === cacheKey &&
+      fs.existsSync(rec.wavPath) &&
+      fs.existsSync(rec.mp3Path)
   );
+}
+
+export function isTtsRequestCached(params: TtsCacheRequest): boolean {
+  const { rawInput, cacheKey } = resolveTtsRequest(params);
+  return Boolean(rawInput && findCachedTtsRecord(loadTtsIndex(), cacheKey, params.ownerUid));
 }
 
 /**
@@ -982,18 +1029,7 @@ export function isTtsRequestCached(params: {
  */
 export async function synthesizeTtsOvozlash(
   ai: GoogleGenAI,
-  params: {
-    text: string;
-    voiceId: string;
-    characterVoiceId?: string;
-    language: TtsLanguage;
-    preset: TtsPreset;
-    speed: number;
-    ownerUid: string;
-    replicatedVoiceConfig?: any;
-    directorStyle?: string;
-    segments?: TtsDirectorSegment[];
-  }
+  params: TtsCacheRequest
 ): Promise<{
   id: string;
   audioUrl: string;
@@ -1014,67 +1050,23 @@ export async function synthesizeTtsOvozlash(
   const t0 = Date.now();
   cleanupExpiredTtsFiles();
 
-  const rawInput = (params.text || "").trim().slice(0, TTS_MODELS_CONFIG.maxTextChars);
+  const {
+    rawInput,
+    clampedSpeed,
+    charVoice,
+    resolvedVoiceId,
+    effectivePitchSemitones,
+    effectiveReplicatedConfig,
+    normalizedText,
+    cleanDirectorStyle,
+    cleanSegments,
+    cacheKey,
+  } = resolveTtsRequest(params);
   if (!rawInput) {
     throw new Error("Текст для озвучки не может быть пустым");
   }
 
-  const clampedSpeed = Math.max(
-    TTS_MODELS_CONFIG.minSpeed,
-    Math.min(TTS_MODELS_CONFIG.maxSpeed, Number(params.speed) || TTS_MODELS_CONFIG.defaultSpeed)
-  );
-
-  // Резолвим мультяшного персонажа из каталога (поддерживаем как явный characterVoiceId, так и выбор в списке голосов)
-  const charVoice = getCharacterVoiceById(params.characterVoiceId || params.voiceId);
-  const resolvedVoiceId = charVoice
-    ? charVoice.voiceId || charVoice.baseVoice || "Leda"
-    : params.voiceId;
-  const effectivePitchSemitones = charVoice ? clampPitchSemitones(charVoice.pitchSemitones) : 0;
-  const effectiveReplicatedConfig = charVoice ? undefined : params.replicatedVoiceConfig;
-
-  const normalizedText =
-    params.language === "uz"
-      ? normalizeUzbekSpeech(rawInput, { decimalStyle: "butun" })
-      : canonicalizeTimedPauseTags(normalizeUzbekApostrophes(rawInput));
-
-  const cleanDirectorStyle = sanitizeStyleForGooglePolicy(
-    String(params.directorStyle || "").trim()
-  );
-  const cleanSegments: TtsDirectorSegment[] = Array.isArray(params.segments)
-    ? params.segments
-        .map((s) => ({
-          timecode: s?.timecode ? String(s.timecode).trim() : undefined,
-          style: sanitizeStyleForGooglePolicy(String(s?.style || cleanDirectorStyle || "").trim()),
-          text:
-            params.language === "uz"
-              ? normalizeUzbekSpeech(String(s?.text || "").trim(), { decimalStyle: "butun" })
-              : canonicalizeTimedPauseTags(normalizeUzbekApostrophes(String(s?.text || "").trim())),
-        }))
-        .filter((s) => s.text.length > 0)
-    : [];
-
-  const cacheKey = crypto
-    .createHash("sha256")
-    .update(
-      JSON.stringify({
-        v: 4,
-        text: normalizedText,
-        voiceId: resolvedVoiceId,
-        characterVoiceId: charVoice?.id || "",
-        pitchSemitones: effectivePitchSemitones,
-        language: params.language,
-        preset: params.preset,
-        speed: clampedSpeed.toFixed(2),
-        directorStyle: cleanDirectorStyle,
-        segments: cleanSegments.map((s) => ({ style: s.style, text: s.text })),
-      })
-    )
-    .digest("hex");
-
-  const index = loadTtsIndex();
-  const cachedRecord = Object.values(index).find(
-    (rec) => rec.cacheKey === cacheKey && fs.existsSync(rec.wavPath) && fs.existsSync(rec.mp3Path)
-  );
+  const cachedRecord = findCachedTtsRecord(loadTtsIndex(), cacheKey, params.ownerUid);
 
   if (cachedRecord) {
     const quota = getTtsQuotaStatus();

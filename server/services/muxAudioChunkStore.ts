@@ -84,6 +84,9 @@ export class MuxAudioChunkStore {
     const total = Number(input.total);
     const index = Number(input.index);
     const ownerUid = String(input.ownerUid || "");
+    if (!ownerUid) {
+      throw new Error("Не указан владелец загрузки аудио");
+    }
 
     if (!Number.isInteger(total) || total < 1 || total > MUX_AUDIO_MAX_CHUNKS) {
       throw new Error(`Некорректное количество частей total (1..${MUX_AUDIO_MAX_CHUNKS})`);
@@ -115,7 +118,7 @@ export class MuxAudioChunkStore {
       };
       this.sessions.set(uploadId, session);
     } else {
-      if (session.ownerUid && ownerUid && session.ownerUid !== ownerUid) {
+      if (session.ownerUid !== ownerUid) {
         throw new Error("Нет доступа к чужой сессии загрузки аудио");
       }
       if (session.total !== total) {
@@ -198,7 +201,7 @@ export class MuxAudioChunkStore {
     if (!session) {
       throw new Error("Загруженная аудиодорожка не найдена или истекла. Попробуйте собрать MP4 снова.");
     }
-    if (session.ownerUid && ownerUid && session.ownerUid !== ownerUid) {
+    if (session.ownerUid !== ownerUid) {
       throw new Error("Нет доступа к чужой загруженной аудиодорожке");
     }
     if (!session.assembledPath || !fs.existsSync(session.assembledPath)) {
