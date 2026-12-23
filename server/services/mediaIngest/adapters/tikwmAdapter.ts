@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { BaseMediaAdapter, type AdapterResult } from "./baseAdapter.ts";
 import type { MediaPlatform } from "../types.ts";
+import { safeDownload } from "../../../safeFetch.ts";
 
 /**
  * TikWM API Adapter
@@ -11,19 +12,15 @@ export class TikWMAdapter extends BaseMediaAdapter {
   readonly name = "TikWMAdapter (3P Dependency: TikWM API)";
 
   canHandle(url: string, platform: MediaPlatform): boolean {
-    return platform === "tiktok" || url.includes("tiktok.com");
+    return platform === "tiktok";
   }
 
   async fetchMedia(url: string, destinationPath: string): Promise<AdapterResult> {
-    const val = this.validateUrl(url);
-    if (!val.valid) {
-      return { success: false, bytes: 0, state: "source_unavailable", error: val.reason };
-    }
-
     try {
       const apiUrl = `https://www.tikwm.com/api/?url=${encodeURIComponent(url.trim())}`;
       const res = await fetch(apiUrl, {
         headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+        signal: AbortSignal.timeout(15_000),
       });
 
       if (!res.ok) {
@@ -56,7 +53,9 @@ export class TikWMAdapter extends BaseMediaAdapter {
       }
 
       // Download actual stream
-      const streamRes = await fetch(streamUrl, {
+      const streamRes = await safeDownload(streamUrl, {
+        maxBytes: 80 * 1024 * 1024,
+        timeoutMs: 60_000,
         headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
       });
 
@@ -69,8 +68,7 @@ export class TikWMAdapter extends BaseMediaAdapter {
         };
       }
 
-      const ab = await streamRes.arrayBuffer();
-      const buf = Buffer.from(ab);
+      const buf = streamRes.body;
 
       if (buf.length < 5000) {
         return {

@@ -13,24 +13,14 @@ import { UploadedFileAdapter } from "./adapters/uploadedFileAdapter.ts";
 import { DirectUrlAdapter } from "./adapters/directUrlAdapter.ts";
 import { TikWMAdapter } from "./adapters/tikwmAdapter.ts";
 import { YtDlpAdapter } from "./adapters/ytdlpAdapter.ts";
-import { CobaltAdapter } from "./adapters/cobaltAdapter.ts";
 import { GeminiYouTubeAdapter } from "./adapters/geminiYoutubeAdapter.ts";
-
-export function detectMediaPlatform(url: string): MediaPlatform {
-  const u = url.toLowerCase();
-  if (u.includes("youtube.com") || u.includes("youtu.be")) return "youtube";
-  if (u.includes("instagram.com")) return "instagram";
-  if (u.includes("tiktok.com")) return "tiktok";
-  if (u.includes("twitter.com") || u.includes("x.com")) return "twitter";
-  return "direct";
-}
+import { detectMediaPlatform } from "./platform.ts";
 
 export class MediaIngestService {
   private uploadedAdapter = new UploadedFileAdapter();
   private directUrlAdapter = new DirectUrlAdapter();
   private tikwmAdapter = new TikWMAdapter();
   private ytdlpAdapter = new YtDlpAdapter();
-  private cobaltAdapter = new CobaltAdapter();
   private geminiYtAdapter = new GeminiYouTubeAdapter();
 
   /**
@@ -141,7 +131,7 @@ export class MediaIngestService {
       }
     }
 
-    // 2. TikTok Strategy: Primary TikWM, Secondary yt-dlp, Tertiary Cobalt
+    // 2. TikTok Strategy: Primary TikWM, Secondary yt-dlp
     if (!mediaDownloaded && platform === "tiktok") {
       // Primary: TikWM
       const startT = Date.now();
@@ -182,7 +172,7 @@ export class MediaIngestService {
       }
     }
 
-    // 3. YouTube Strategy: Primary yt-dlp, Secondary Cobalt, Tertiary Gemini transcript_only
+    // 3. YouTube Strategy: Primary yt-dlp, Secondary Gemini transcript_only
     if (!mediaDownloaded && platform === "youtube") {
       // Primary: yt-dlp
       console.log(`[MediaIngestService ${jobId}] Trying yt-dlp for YouTube...`);
@@ -203,65 +193,45 @@ export class MediaIngestService {
         mediaDownloaded = true;
         successfulAdapter = this.ytdlpAdapter.name;
       } else {
-        // Secondary: Cobalt
-        console.log(`[MediaIngestService ${jobId}] yt-dlp failed, trying internal Cobalt for YouTube...`);
-        const cobStart = Date.now();
-        const cobRes = await this.cobaltAdapter.fetchMedia(rawUrl, tempMediaFile);
+        // Secondary: Gemini YouTube Direct Analysis (returns transcript_only)
+        console.log(`[MediaIngestService ${jobId}] Downloads blocked on Cloud Run. Trying Gemini multimodal analysis...`);
+        const gemStart = Date.now();
+        const gemRes = await this.geminiYtAdapter.analyzeYouTubeVideo(rawUrl, aiClient);
         attemptLogs.push({
-          adapter: this.cobaltAdapter.name,
+          adapter: this.geminiYtAdapter.name,
           timestamp: new Date().toISOString(),
-          stage: "download",
-          status: cobRes.success ? "success" : "failed",
-          durationMs: Date.now() - cobStart,
-          downloadedBytes: cobRes.bytes,
-          error: cobRes.error,
-          rawDetails: cobRes.rawDetails,
+          stage: "inspect",
+          status: gemRes.success ? "success" : "failed",
+          durationMs: Date.now() - gemStart,
+          error: gemRes.error,
         });
 
-        if (cobRes.success) {
-          mediaDownloaded = true;
-          successfulAdapter = this.cobaltAdapter.name;
-        } else {
-          // Tertiary: Gemini YouTube Direct Analysis (returns transcript_only)
-          console.log(`[MediaIngestService ${jobId}] Downloads blocked on Cloud Run. Trying Gemini multimodal analysis...`);
-          const gemStart = Date.now();
-          const gemRes = await this.geminiYtAdapter.analyzeYouTubeVideo(rawUrl, aiClient);
-          attemptLogs.push({
-            adapter: this.geminiYtAdapter.name,
-            timestamp: new Date().toISOString(),
-            stage: "inspect",
-            status: gemRes.success ? "success" : "failed",
-            durationMs: Date.now() - gemStart,
-            error: gemRes.error,
-          });
-
-          if (gemRes.success && gemRes.segments.length > 0) {
-            cleanup();
-            return {
-              state: "transcript_only",
-              platform: "youtube",
-              sourceUrl: rawUrl,
-              audioDuration: 0,
-              videoDuration: 0,
-              audioStartTimeOffset: 0,
-              adapterUsed: this.geminiYtAdapter.name,
-              hasSpeech: gemRes.hasSpeech,
-              detectedLanguage: gemRes.detectedLanguage,
-              suggestedTopic: gemRes.suggestedTopic,
-              segments: gemRes.segments,
-              fullTimedScript: gemRes.fullTimedScript,
-              cleanUzbekScript: gemRes.cleanUzbekScript,
-              attemptLogs,
-              userFriendlyReason: "YouTube to'g'ridan-to'g'ri oqimni chekladi. Matn Gemini video tahlili orqali olindi.",
-              requiresFileUpload: true,
-              transcriptOnlyNotice: gemRes.transcriptOnlyNotice,
-            };
-          }
+        if (gemRes.success && gemRes.segments.length > 0) {
+          cleanup();
+          return {
+            state: "transcript_only",
+            platform: "youtube",
+            sourceUrl: rawUrl,
+            audioDuration: 0,
+            videoDuration: 0,
+            audioStartTimeOffset: 0,
+            adapterUsed: this.geminiYtAdapter.name,
+            hasSpeech: gemRes.hasSpeech,
+            detectedLanguage: gemRes.detectedLanguage,
+            suggestedTopic: gemRes.suggestedTopic,
+            segments: gemRes.segments,
+            fullTimedScript: gemRes.fullTimedScript,
+            cleanUzbekScript: gemRes.cleanUzbekScript,
+            attemptLogs,
+            userFriendlyReason: "YouTube to'g'ridan-to'g'ri oqimni chekladi. Matn Gemini video tahlili orqali olindi.",
+            requiresFileUpload: true,
+            transcriptOnlyNotice: gemRes.transcriptOnlyNotice,
+          };
         }
       }
     }
 
-    // 4. Instagram Strategy: Primary yt-dlp, Secondary Cobalt
+    // 4. Instagram Strategy: yt-dlp
     if (!mediaDownloaded && platform === "instagram") {
       const ytStart = Date.now();
       const ytRes = await this.ytdlpAdapter.fetchMedia(rawUrl, tempMediaFile);
@@ -279,27 +249,10 @@ export class MediaIngestService {
       if (ytRes.success) {
         mediaDownloaded = true;
         successfulAdapter = this.ytdlpAdapter.name;
-      } else {
-        const cobStart = Date.now();
-        const cobRes = await this.cobaltAdapter.fetchMedia(rawUrl, tempMediaFile);
-        attemptLogs.push({
-          adapter: this.cobaltAdapter.name,
-          timestamp: new Date().toISOString(),
-          stage: "download",
-          status: cobRes.success ? "success" : "failed",
-          durationMs: Date.now() - cobStart,
-          downloadedBytes: cobRes.bytes,
-          error: cobRes.error,
-        });
-
-        if (cobRes.success) {
-          mediaDownloaded = true;
-          successfulAdapter = this.cobaltAdapter.name;
-        }
       }
     }
 
-    // 5. X / Twitter Strategy: Primary yt-dlp, Secondary Cobalt
+    // 5. X / Twitter Strategy: yt-dlp
     if (!mediaDownloaded && platform === "twitter") {
       const ytStart = Date.now();
       const ytRes = await this.ytdlpAdapter.fetchMedia(rawUrl, tempMediaFile);
@@ -317,23 +270,6 @@ export class MediaIngestService {
       if (ytRes.success) {
         mediaDownloaded = true;
         successfulAdapter = this.ytdlpAdapter.name;
-      } else {
-        const cobStart = Date.now();
-        const cobRes = await this.cobaltAdapter.fetchMedia(rawUrl, tempMediaFile);
-        attemptLogs.push({
-          adapter: this.cobaltAdapter.name,
-          timestamp: new Date().toISOString(),
-          stage: "download",
-          status: cobRes.success ? "success" : "failed",
-          durationMs: Date.now() - cobStart,
-          downloadedBytes: cobRes.bytes,
-          error: cobRes.error,
-        });
-
-        if (cobRes.success) {
-          mediaDownloaded = true;
-          successfulAdapter = this.cobaltAdapter.name;
-        }
       }
     }
 

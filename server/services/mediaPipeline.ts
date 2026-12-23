@@ -5,7 +5,6 @@
  * - DirectUrlAdapter (Direct HTTP media streams)
  * - TikWMAdapter (3P Dependency: TikWM API)
  * - YtDlpAdapter (Audio-first direct stream downloader)
- * - CobaltAdapter (Isolated internal Cobalt-compatible microservice)
  * - GeminiYouTubeAdapter (Multimodal video understanding for transcript_only mode)
  */
 
@@ -90,7 +89,7 @@ export async function runMediaDubbingPipeline(
   aiClient: GoogleGenAI
 ): Promise<PipelineResult> {
   const attemptId = `pipe-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const downloaderVersion = "yt-dlp 2026.08.19 + Cobalt 11.7.1";
+  const downloaderVersion = "yt-dlp 2026.08.19";
   const ffmpegVersion = "ffmpeg 4.4.2";
 
   const ingestRes = await mediaIngestService.processJob(params, aiClient);
