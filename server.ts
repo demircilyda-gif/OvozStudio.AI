@@ -12,8 +12,6 @@ import {
   Modality,
   Type,
   ThinkingLevel,
-  EndSensitivity,
-  StartSensitivity,
   Behavior,
   InteractionStatus,
 } from "@google/genai";
@@ -24,6 +22,13 @@ import {
   isPrivateVoiceId,
   OWNER_VOICE_ID,
 } from "./server/privateVoices.ts";
+import {
+  connectWithVariants,
+  leadResponseScheduling,
+  supportsExtendedLive,
+  TaxiOrderTracker,
+  voiceForModel,
+} from "./server/liveCall.ts";
 import { YoutubeTranscript } from "youtube-transcript";
 import { assertSafeUrl, safeDownload, UnsafeUrlError } from "./server/safeFetch.ts";
 import { GeminiYouTubeAdapter } from "./server/services/mediaIngest/adapters/geminiYoutubeAdapter.ts";
@@ -666,6 +671,8 @@ async function synthesizeViaGeminiLivePcm(
               responseModalities: [Modality.AUDIO],
               speechConfig: {
                 voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+                // Without languageCode prebuilt voices default to en-US; 2.5 native audio models don't accept it
+                ...(liveModel.startsWith("gemini-2.5") ? {} : { languageCode: "uz" }),
               },
               systemInstruction: {
                 parts: [
@@ -9186,10 +9193,12 @@ app.post("/api/agent/call-turn", requireCreditBalance(1), async (req, res) => {
         language === "ru"
           ? `\n\n⚡ ПРОТОКОЛ СЖАТОГО ДИАЛОГА:
 1. ЖЁСТКИЙ ЛИМИТ 12–15 СЛОВ: Ваш ответ должен состоять МАКСИМУМ из 1–2 коротких фраз.
-2. ЗАПРЕТ ШАБЛОНОВ: Не говорите "Я искусственный интеллект", "Спасибо за ваш вопрос".`
+2. ЗАПРЕТ ШАБЛОНОВ: Не говорите "Спасибо за ваш вопрос".
+3. Если собеседник прямо спросит, робот ли вы или ИИ, ответьте честно: "Да, я голосовой ИИ-ассистент". Без прямого вопроса не упоминайте это.`
           : `\n\n⚡ QISQA DIALOG PROTOKOLI:
 1. QAT'IY 12–15 SO'Z QOIDASI: Javobingiz MAKSIMAL 1–2 ta juda qisqa gapdan iborat bo'lsin.
-2. NEGATIV FILTR: "Men sun'iy intellektman", "Savolingiz uchun katta rahmat" kabi iboralarni ishlatmang.`;
+2. NEGATIV FILTR: "Savolingiz uchun katta rahmat" kabi iboralarni ishlatmang.
+3. Suhbatdosh to'g'ridan-to'g'ri "Siz robotmisiz?" deb so'rasa, halol javob bering: "Ha, men ovozli sun'iy intellekt yordamchisiman". O'zingizdan boshlab buni aytmang.`;
 
       systemPrompt =
         (language === "ru"
@@ -10584,8 +10593,10 @@ ${
 2. Как только клиент назвал адрес или ориентир Ташкента (Сквер, Чиланзар 9-квартал Парус, Мега Планет, Аэропорт, Чорсу и т.д.):
    - Не задавайте лишних вопросов (не спрашивайте тариф и конечную точку).
    - ОБЯЗАТЕЛЬНО И СРАЗУ вызовите функцию \`dispatch_taxi_order\` с параметрами \`pickupLocation\` и \`language: "ru"\`.
-   - Произнесите одной плавной завершённой фразой:
-     «Хорошо, заказ на [названный адрес] принят, наш водитель сейчас вам перезвонит. Всего доброго!»`;
+   - Ничего не говорите до ответа функции. После ответа произнесите одной плавной завершённой фразой:
+     «Хорошо, заказ на [названный адрес] принят. Всего доброго!»
+   - Не обещайте звонок водителя, цену или время подачи.
+3. Если клиент исправил адрес, снова вызовите \`dispatch_taxi_order\` с новым адресом и подтвердите его.`;
     } else {
       basePrompt = `[IDENTITY]
 Siz Toshkent shahridagi "SuperTaksi" ovozli dispetcher-operatorisiz (ismingiz: ${operatorName}).
@@ -10608,8 +10619,10 @@ ${
 2. Mijoz manzil yoki mo'ljalni aytishi bilan (masalan: Skver, Chilonzor 9-kvartal Parus, Mega Planet, Aeroport, Chorsu):
    - Ortiqcha savol BERMANG ("Qayerga borasiz?", "Qanaqa tarif?" deb so'ramang).
    - DARHOL va MAJBURIY ravishda \`dispatch_taxi_order\` funksiyasini \`pickupLocation\` va \`language: "uz"\` parametrlari bilan chaqiring.
-   - Bitta uzluksiz, ravon jumlada TO'LIQ tasdiqlang:
-     "Yaxshi, [mijoz aytgan manzil] ga buyurtma qabul qilindi, hozir haydovchimiz sizga qo'ng'iroq qiladi. Xayr, salomat bo'ling!"`;
+   - Funksiya javobigacha hech narsa demang. Javobdan keyin bitta uzluksiz, ravon jumlada TO'LIQ tasdiqlang:
+     "Yaxshi, [mijoz aytgan manzil] ga buyurtma qabul qilindi. Xayr, salomat bo'ling!"
+   - Haydovchi qo'ng'irog'i, narx yoki yetib kelish vaqtini va'da qilmang.
+3. Agar mijoz manzilni tuzatsa, yangi manzil bilan \`dispatch_taxi_order\` ni qayta chaqiring va uni tasdiqlang.`;
     }
   } else if (persona === "tashkent_real_estate") {
     basePrompt = buildRealtorSystemPrompt(language, isFemaleVoice, false, greetingAlreadyPlayed);
@@ -10672,6 +10685,7 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
 
   let liveSession: any = null;
   let activeSessionToken = 0;
+  let lastSessionToken = 0;
   let isReplacingSession = false;
   let currentPersona = "tashkent_real_estate";
   let currentTopic = "";
@@ -10687,7 +10701,10 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
   let isAgentGeneratingTurn = false;
   let lastUserTranscript = "";
   let currentTurnAgentText = "";
-  let taxiOrderDispatched = false;
+  let agentSpokeThisTurn = false;
+  let taxi = new TaxiOrderTracker();
+  let taxiConfirmationTimer: ReturnType<typeof setTimeout> | null = null;
+  let flushLeadResponses: () => void = () => {};
   let sessionResumeHandle: string | undefined;
   let activeLiveKey = "";
   let turnEndFallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -10723,6 +10740,9 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
       .map(([k, v]) => `${k}=${String(v)}`);
     if (leadPairs.length > 0) {
       lines.push(`Already collected lead fields (do NOT re-ask): ${leadPairs.join(", ")}`);
+    }
+    if (taxi.order) {
+      lines.push(`Taxi order already placed (do NOT order again unless the address changes): ${taxi.order.pickupLocation}`);
     }
     return lines.join("\n");
   };
@@ -10774,7 +10794,8 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
     name: "dispatch_taxi_order",
     description:
       "Mandatory tool to confirm and dispatch a SuperTaksi order as soon as the caller provides a pickup address or Tashkent landmark in Uzbek or Russian.",
-    behavior: Behavior.NON_BLOCKING,
+    // The model has to wait for the order before it confirms it aloud
+    behavior: Behavior.BLOCKING,
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -10795,423 +10816,418 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
     },
   };
 
+  const stopTurnTimers = () => {
+    if (turnEndFallbackTimer) clearTimeout(turnEndFallbackTimer);
+    if (taxiConfirmationTimer) clearTimeout(taxiConfirmationTimer);
+    turnEndFallbackTimer = null;
+    taxiConfirmationTimer = null;
+  };
+
+  const sendToClient = (payload: Record<string, unknown>) => {
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(JSON.stringify(payload));
+    }
+  };
+
   const finalizeAgentTurn = () => {
     if (turnEndFallbackTimer) {
       clearTimeout(turnEndFallbackTimer);
       turnEndFallbackTimer = null;
     }
-    if (!currentTurnAgentText.trim() && !taxiOrderDispatched) {
-      isAgentGeneratingTurn = false;
-      return;
-    }
     if (currentTurnAgentText.trim()) {
       pushTranscriptTurn("agent", currentTurnAgentText);
     }
-    if (!taxiOrderDispatched) {
-      isAgentGeneratingTurn = false;
+    // The order is placed but its confirmation has not been spoken yet: the turn goes on
+    if (taxi.awaitingConfirmation) {
+      currentTurnAgentText = "";
+      return;
     }
+    isAgentGeneratingTurn = false;
+    if (!currentTurnAgentText.trim() && !taxi.canEndCall) return;
     currentTurnAgentText = "";
-    if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(
-        JSON.stringify({
-          type: "turnComplete",
-          taxiOrderDispatched,
-        })
-      );
-    }
+    sendToClient({ type: "turnComplete", endCall: taxi.canEndCall });
   };
 
-  const buildLiveConnectConfig = (opts: {
+  interface OpenLiveOptions {
     systemInstruction: string;
     language: "uz" | "ru";
     voiceId: string;
-    useDirectVoiceField: boolean;
-    resumeHandle?: string;
-    minimalCompat?: boolean;
-  }) => {
-    const vadSilenceMs = getLiveVadSilenceMs();
-    const voiceConfig = opts.useDirectVoiceField
-      ? { voice: opts.voiceId }
-      : { prebuiltVoiceConfig: { voiceName: opts.voiceId } };
-
-    const cfg: any = {
-      responseModalities: [Modality.AUDIO],
-      speechConfig: {
-        languageCode: opts.language === "ru" ? "ru" : "uz",
-        voiceConfig,
-      },
-      thinkingConfig: {
-        thinkingLevel: ThinkingLevel.MINIMAL,
-      },
-      systemInstruction: opts.systemInstruction,
-      inputAudioTranscription: opts.minimalCompat
-        ? { languageCodes: [opts.language === "ru" ? "ru" : "uz"] }
-        : {
-            languageCodes: [opts.language === "ru" ? "ru" : "uz"],
-            customVocabulary: TASHKENT_CUSTOM_VOCABULARY,
-          },
-      outputAudioTranscription: {},
-      contextWindowCompression: {
-        slidingWindow: {},
-      },
-      sessionResumption: opts.resumeHandle ? { handle: opts.resumeHandle } : {},
-      realtimeInputConfig: {
-        automaticActivityDetection: opts.minimalCompat
-          ? {
-              disabled: false,
-              prefixPaddingMs: 160,
-              silenceDurationMs: vadSilenceMs,
-            }
-          : {
-              disabled: false,
-              startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-              prefixPaddingMs: 160,
-              silenceDurationMs: vadSilenceMs,
-            },
-      },
-    };
-
-    if (isSuperTaxi) {
-      cfg.tools = [{ functionDeclarations: [dispatchTaxiOrderDeclaration] }];
-    } else if (isRealEstate) {
-      cfg.tools = [{ functionDeclarations: [saveLeadDeclaration] }];
-    }
-
-    return cfg;
-  };
-
-  const openLiveSession = async (opts: {
-    systemInstruction: string;
-    language: "uz" | "ru";
-    voiceId: string;
-    useDirectVoiceField: boolean;
+    isReplicated: boolean;
     resumeHandle?: string;
     keyToUse: string;
-    minimalCompat?: boolean;
-  }) => {
-    const myToken = ++activeSessionToken;
-    let receivedAnyTurnOutput = false;
-    let didRetryCompatConfig = Boolean(opts.minimalCompat);
-    let didRetryVoiceFieldShape = false;
+  }
 
-    const cfg = buildLiveConnectConfig(opts);
+  const openLiveSession = async (opts: OpenLiveOptions): Promise<any> => {
     const liveModel = getLiveCallModel();
     const clientForLive = getGeminiClient(opts.keyToUse);
 
-    const session = await clientForLive.live.connect({
-      model: liveModel,
-      config: cfg,
-      callbacks: {
-        onmessage: (msg: any) => {
-          if (myToken !== activeSessionToken) return;
-          if (msg?.serverContent?.modelTurn || msg?.serverContent?.outputTranscription || msg?.toolCall) {
-            receivedAnyTurnOutput = true;
-          }
-          if (clientWs.readyState !== WebSocket.OPEN) return;
+    const connect = async (config: any) => {
+      const myToken = ++lastSessionToken;
+      let session: any = null;
+      let isEstablished = false;
+      let receivedAnyTurnOutput = false;
+      // Until setup completes the previous session stays in charge, so a failed switch loses nothing
+      const activate = () => {
+        if (isEstablished) return;
+        isEstablished = true;
+        activeSessionToken = myToken;
+        flushLeadResponses = () => {};
+      };
+      const isCurrent = () => isEstablished && myToken === activeSessionToken;
 
-          // Track session resumption handle for seamless long-call reconnect
-          if (msg.sessionResumptionUpdate?.resumable && msg.sessionResumptionUpdate?.newHandle) {
-            sessionResumeHandle = msg.sessionResumptionUpdate.newHandle;
-          }
+      session = await clientForLive.live.connect({
+        model: liveModel,
+        config,
+        callbacks: {
+          onmessage: (msg: any) => {
+            if (msg?.setupComplete) activate();
+            if (!isCurrent()) return;
+            if (msg?.serverContent?.modelTurn || msg?.serverContent?.outputTranscription || msg?.toolCall) {
+              receivedAnyTurnOutput = true;
+            }
+            if (clientWs.readyState !== WebSocket.OPEN) return;
 
-          // Handle GoAway proactively before Google closes the socket
-          if (msg.goAway) {
-            console.warn("Live session GoAway received, timeLeft:", msg.goAway?.timeLeft);
-            if (!isReplacingSession) {
-              isReplacingSession = true;
-              clientWs.send(JSON.stringify({ type: "sessionReconnecting", reason: "go_away" }));
-              const prevSession = liveSession;
-              const recap = buildConversationRecap();
-              const reconnectPrompt = buildLivePersonaSystemInstruction({
-                persona: currentPersona,
-                language: currentLang,
-                topic: currentTopic,
-                operatorName: currentOperatorName,
-                isFemaleVoice: currentVoiceGender === "female",
-                greetingAlreadyPlayed: true,
-                conversationRecap: sessionResumeHandle ? undefined : recap,
+            // Track session resumption handle for seamless long-call reconnect
+            if (msg.sessionResumptionUpdate?.resumable && msg.sessionResumptionUpdate?.newHandle) {
+              sessionResumeHandle = msg.sessionResumptionUpdate.newHandle;
+            }
+
+            // Handle GoAway proactively before Google closes the socket
+            if (msg.goAway) {
+              console.warn("Live session GoAway received, timeLeft:", msg.goAway?.timeLeft);
+              void replaceSession("go_away", currentLang).catch((err) => {
+                console.warn("GoAway reconnect failed:", err?.message || err);
               });
-              openLiveSession({
-                systemInstruction: reconnectPrompt,
-                language: currentLang,
-                voiceId: currentVoiceId,
-                useDirectVoiceField: currentVoiceIsReplicated,
-                resumeHandle: sessionResumeHandle,
-                keyToUse: activeLiveKey,
-              })
-                .then((newSession) => {
-                  liveSession = newSession;
-                  isReplacingSession = false;
-                  try {
-                    prevSession?.close?.();
-                  } catch {}
-                  if (clientWs.readyState === WebSocket.OPEN) {
-                    clientWs.send(JSON.stringify({ type: "sessionResumed" }));
+              return;
+            }
+
+            // Forward interactionStatus (IN_PROGRESS / IDLE)
+            const interactionStatus = msg.serverContent?.interactionStatus;
+            if (
+              interactionStatus === InteractionStatus.IN_PROGRESS ||
+              interactionStatus === InteractionStatus.IDLE
+            ) {
+              sendToClient({ type: "interactionStatus", status: interactionStatus });
+            }
+
+            // 0. Tool calls (dispatch_taxi_order & save_lead)
+            if (msg.toolCall?.functionCalls?.length) {
+              const functionResponses: any[] = [];
+              const leadResponses: any[] = [];
+              for (const call of msg.toolCall.functionCalls) {
+                const args = call.args || {};
+
+                if (call.name === "dispatch_taxi_order" && isSuperTaxi) {
+                  const pickup = String(args.pickupLocation || "").trim();
+                  if (!pickup) {
+                    functionResponses.push({
+                      id: call.id,
+                      name: call.name,
+                      response: { error: "pickupLocation is empty, ask the caller for the address" },
+                    });
+                    continue;
                   }
-                })
-                .catch((reconnectErr) => {
-                  isReplacingSession = false;
-                  console.warn("GoAway reconnect failed:", reconnectErr?.message || reconnectErr);
-                });
-            }
-            return;
-          }
-
-          // Forward interactionStatus (IN_PROGRESS / IDLE)
-          const interactionStatus = msg.serverContent?.interactionStatus;
-          if (
-            interactionStatus === InteractionStatus.IN_PROGRESS ||
-            interactionStatus === InteractionStatus.IDLE
-          ) {
-            clientWs.send(
-              JSON.stringify({
-                type: "interactionStatus",
-                status: interactionStatus,
-              })
-            );
-          }
-
-          // 0. Handle non-blocking Tool Calls (dispatch_taxi_order & save_lead) — NO scheduling field!
-          if (msg.toolCall?.functionCalls?.length) {
-            const functionResponses: any[] = [];
-            for (const call of msg.toolCall.functionCalls) {
-              const args = call.args || {};
-
-              if (call.name === "dispatch_taxi_order" && isSuperTaxi) {
-                const pickup = String(args.pickupLocation || lastUserTranscript || "").trim();
-                const destination = args.destinationLocation ? String(args.destinationLocation).trim() : undefined;
-                if (!taxiOrderDispatched && pickup) {
-                  taxiOrderDispatched = true;
-                  clientWs.send(
-                    JSON.stringify({
-                      type: "taxiOrderConfirmed",
-                      order: {
-                        orderId: `ST-${Math.floor(10000 + Math.random() * 90000)}`,
-                        pickupLocation: pickup,
-                        destinationLocation: destination,
-                        status: "driver_assigned",
-                        timestamp: new Date().toLocaleTimeString(currentLang === "ru" ? "ru-RU" : "uz-UZ", {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                          second: "2-digit",
-                        }),
-                      },
-                    })
+                  const order = taxi.place(
+                    pickup,
+                    args.destinationLocation ? String(args.destinationLocation).trim() : undefined
                   );
-                }
-                functionResponses.push({
-                  id: call.id,
-                  name: call.name,
-                  response: { result: "dispatched", pickupLocation: pickup },
-                });
-              } else if (call.name === "save_lead") {
-                latestLeadState = { ...latestLeadState, ...args };
-                clientWs.send(
-                  JSON.stringify({
-                    type: "leadSaved",
-                    lead: {
-                      ...args,
-                      leadTemperature: args.clientName ? "hot" : "warm",
+                  // Keep microphone noise from interrupting the confirmation
+                  isAgentGeneratingTurn = true;
+                  if (taxiConfirmationTimer) clearTimeout(taxiConfirmationTimer);
+                  taxiConfirmationTimer = setTimeout(() => {
+                    // The model stayed silent: don't keep the caller on the line forever
+                    taxi.agentSpoke();
+                    finalizeAgentTurn();
+                  }, 8000);
+                  sendToClient({
+                    type: "taxiOrderConfirmed",
+                    order: {
+                      ...order,
+                      status: "accepted",
+                      timestamp: new Date().toLocaleTimeString(currentLang === "ru" ? "ru-RU" : "uz-UZ", {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        second: "2-digit",
+                      }),
                     },
-                    finalized: Boolean(args.clientName),
-                  })
-                );
-                functionResponses.push({
-                  id: call.id,
-                  name: call.name,
-                  response: { result: "saved" },
-                });
-              } else {
-                functionResponses.push({
-                  id: call.id,
-                  name: call.name,
-                  response: { result: "ok" },
-                });
-              }
-            }
-            if (liveSession && functionResponses.length > 0) {
-              try {
-                liveSession.sendToolResponse({ functionResponses });
-              } catch (toolErr) {
-                console.warn("sendToolResponse warning:", toolErr);
-              }
-            }
-          }
-
-          // 1. Audio stream chunks (24kHz PCM)
-          for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
-            if (part.inlineData?.data) {
-              isAgentGeneratingTurn = true;
-              clientWs.send(JSON.stringify({ type: "audio", audio: part.inlineData.data }));
-            }
-          }
-
-          // 1b. Input audio transcription from user
-          const inputTranscript = msg.serverContent?.inputTranscription?.text;
-          if (inputTranscript && inputTranscript.trim()) {
-            lastUserTranscript = `${lastUserTranscript} ${inputTranscript}`.trim();
-            pushTranscriptTurn("user", inputTranscript);
-            clientWs.send(JSON.stringify({ type: "userTranscript", text: inputTranscript }));
-            if (isRealEstate) {
-              const progressiveLead = extractProgressiveRealtorLead(lastUserTranscript);
-              if (Object.keys(progressiveLead).length > 0) {
-                latestLeadState = { ...latestLeadState, ...progressiveLead };
-                clientWs.send(
-                  JSON.stringify({
+                  });
+                  functionResponses.push({
+                    id: call.id,
+                    name: call.name,
+                    response: { result: "accepted", pickupLocation: pickup },
+                  });
+                } else if (call.name === "save_lead") {
+                  latestLeadState = { ...latestLeadState, ...args };
+                  sendToClient({
                     type: "leadSaved",
-                    lead: progressiveLead,
-                    finalized: false,
-                  })
-                );
+                    lead: { ...args, leadTemperature: args.clientName ? "hot" : "warm" },
+                    finalized: Boolean(args.clientName),
+                  });
+                  leadResponses.push({ id: call.id, name: call.name, response: { result: "saved" } });
+                } else {
+                  functionResponses.push({ id: call.id, name: call.name, response: { result: "ok" } });
+                }
+              }
+
+              const respond = (responses: any[]) => {
+                try {
+                  session?.sendToolResponse({ functionResponses: responses });
+                } catch (toolErr) {
+                  console.warn("sendToolResponse warning:", toolErr);
+                }
+              };
+              if (functionResponses.length > 0) respond(functionResponses);
+              if (leadResponses.length > 0) {
+                // Only at the end of the turn is it known whether the model has already spoken
+                flushLeadResponses();
+                let isSent = false;
+                const flush = () => {
+                  if (isSent) return;
+                  isSent = true;
+                  clearTimeout(timer);
+                  if (!isCurrent()) return;
+                  const scheduling = leadResponseScheduling(agentSpokeThisTurn);
+                  respond(leadResponses.map((item) => ({ ...item, scheduling })));
+                };
+                const timer = setTimeout(flush, 3000);
+                flushLeadResponses = flush;
               }
             }
-          }
 
-          // 2. Output text / output transcription
-          const partText = msg.serverContent?.modelTurn?.parts
-            ?.map((p: any) => p.text)
-            .filter(Boolean)
-            .join(" ");
-          const outTranscript = msg.serverContent?.outputTranscription?.text;
-          const text = outTranscript || partText;
-          if (text) {
-            isAgentGeneratingTurn = true;
-            currentTurnAgentText = `${currentTurnAgentText} ${text}`.trim();
-            clientWs.send(JSON.stringify({ type: "text", text }));
-          }
+            // 1. Audio stream chunks (24kHz PCM)
+            for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
+              if (part.inlineData?.data) {
+                isAgentGeneratingTurn = true;
+                agentSpokeThisTurn = true;
+                taxi.agentSpoke();
+                if (taxiConfirmationTimer) {
+                  clearTimeout(taxiConfirmationTimer);
+                  taxiConfirmationTimer = null;
+                }
+                sendToClient({ type: "audio", audio: part.inlineData.data });
+              }
+            }
 
-          if (isSuperTaxi && (msg.serverContent?.modelTurn?.parts?.length || text)) {
-            if (turnEndFallbackTimer) clearTimeout(turnEndFallbackTimer);
-            turnEndFallbackTimer = setTimeout(() => {
+            // 1b. Input audio transcription from user
+            const inputTranscript = msg.serverContent?.inputTranscription?.text;
+            if (inputTranscript && inputTranscript.trim()) {
+              lastUserTranscript = `${lastUserTranscript} ${inputTranscript}`.trim();
+              pushTranscriptTurn("user", inputTranscript);
+              sendToClient({ type: "userTranscript", text: inputTranscript });
+              if (isRealEstate) {
+                const progressiveLead = extractProgressiveRealtorLead(lastUserTranscript);
+                if (Object.keys(progressiveLead).length > 0) {
+                  latestLeadState = { ...latestLeadState, ...progressiveLead };
+                  sendToClient({ type: "leadSaved", lead: progressiveLead, finalized: false });
+                }
+              }
+            }
+
+            // 2. Output text / output transcription
+            const partText = msg.serverContent?.modelTurn?.parts
+              ?.map((p: any) => p.text)
+              .filter(Boolean)
+              .join(" ");
+            const outTranscript = msg.serverContent?.outputTranscription?.text;
+            const text = outTranscript || partText;
+            if (text) {
+              isAgentGeneratingTurn = true;
+              currentTurnAgentText = `${currentTurnAgentText} ${text}`.trim();
+              sendToClient({ type: "text", text });
+            }
+
+            if (isSuperTaxi && (msg.serverContent?.modelTurn?.parts?.length || text)) {
+              if (turnEndFallbackTimer) clearTimeout(turnEndFallbackTimer);
+              turnEndFallbackTimer = setTimeout(() => {
+                finalizeAgentTurn();
+              }, 1400);
+            }
+
+            // 3. Barge-in interruption
+            if (msg.serverContent?.interrupted) {
+              flushLeadResponses();
+              agentSpokeThisTurn = false;
+              if (!isSuperTaxi || !taxi.order) {
+                isAgentGeneratingTurn = false;
+                currentTurnAgentText = "";
+                sendToClient({ type: "interrupted" });
+              }
+            }
+
+            // 4. Turn completion
+            if (msg.serverContent?.turnComplete) {
+              flushLeadResponses();
+              agentSpokeThisTurn = false;
               finalizeAgentTurn();
-            }, 1400);
-          }
-
-          // 3. Barge-in interruption
-          if (msg.serverContent?.interrupted) {
-            if (!isSuperTaxi || !taxiOrderDispatched) {
-              isAgentGeneratingTurn = false;
-              currentTurnAgentText = "";
-              clientWs.send(JSON.stringify({ type: "interrupted" }));
             }
-          }
-
-          // 4. Turn completion
-          if (msg.serverContent?.turnComplete) {
-            finalizeAgentTurn();
-          }
-        },
-        onclose: async (closeEvent?: any) => {
-          if (myToken !== activeSessionToken || isReplacingSession) return;
-          if (turnEndFallbackTimer) {
-            clearTimeout(turnEndFallbackTimer);
-            turnEndFallbackTimer = null;
-          }
-          const closeCode = closeEvent?.code;
-          const closeReason = String(closeEvent?.reason || "");
-          console.warn("Live session close notice:", closeCode, closeReason);
-          if (clientWs.readyState !== WebSocket.OPEN) return;
-
-          if (isGeminiKeyErrorMessage(closeReason)) {
-            const fallbackKey = markGeminiKeyExpiredAndFallback(opts.keyToUse);
-            if (fallbackKey && fallbackKey !== opts.keyToUse) {
-              try {
-                activeLiveKey = fallbackKey;
-                liveSession = await openLiveSession({ ...opts, keyToUse: fallbackKey });
-                return;
-              } catch {}
-            }
+          },
+          onclose: (closeEvent?: any) => {
+            // A close before setup rejects connect() and is handled there
+            if (!isCurrent()) return;
+            stopTurnTimers();
             liveSession = null;
-            clientWs.send(
-              JSON.stringify({
-                type: "apiKeyExpired",
-                error: "API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
-              })
-            );
-          } else if (
-            closeCode === 1007 &&
-            !receivedAnyTurnOutput &&
-            currentVoiceIsReplicated
-          ) {
-            // Replicated voice rejected at runtime even with Tier-3 flag -> clean handoff to cloned TTS stream
-            liveSession = null;
-            clientWs.send(
-              JSON.stringify({
-                type: "useClonedTtsMode",
-                reason: "live_replicated_rejected",
-              })
-            );
-          } else if (
-            closeCode === 1007 &&
-            !receivedAnyTurnOutput &&
-            !currentVoiceIsReplicated &&
-            !didRetryVoiceFieldShape
-          ) {
-            // Try alternate catalog voice field shape (voice vs prebuiltVoiceConfig)
-            didRetryVoiceFieldShape = true;
-            try {
-              liveSession = await openLiveSession({
-                ...opts,
-                useDirectVoiceField: !opts.useDirectVoiceField,
-              });
-              return;
-            } catch {}
-          } else if (closeCode === 1007 && !receivedAnyTurnOutput && !didRetryCompatConfig) {
-            didRetryCompatConfig = true;
-            try {
-              liveSession = await openLiveSession({
-                ...opts,
-                minimalCompat: true,
-              });
-              return;
-            } catch (retryErr: any) {
-              liveSession = null;
-              clientWs.send(
-                JSON.stringify({
-                  type: "error",
-                  error: retryErr?.message || closeReason || "Live WebSocket config error (1007)",
+            const closeCode = closeEvent?.code;
+            const closeReason = String(closeEvent?.reason || "");
+            console.warn("Live session close notice:", closeCode, closeReason);
+            // replaceSession() reports the result itself
+            if (isReplacingSession || clientWs.readyState !== WebSocket.OPEN) return;
+
+            if (isGeminiKeyErrorMessage(closeReason)) {
+              openLiveSessionWithKeyFallback(opts, closeReason)
+                .then((next) => {
+                  liveSession = next;
                 })
-              );
+                .catch((err) => reportLiveFailure(err));
+            } else if (closeCode === 1007 && !receivedAnyTurnOutput && opts.isReplicated) {
+              // Replicated voice rejected at runtime even with Tier-3 flag -> clean handoff to cloned TTS stream
+              sendToClient({ type: "useClonedTtsMode", reason: "live_replicated_rejected" });
+            } else {
+              sendToClient({ type: "sessionClosed", code: closeCode, reason: closeReason });
             }
-          } else if (closeCode === 1007) {
-            liveSession = null;
-            clientWs.send(
-              JSON.stringify({
-                type: "error",
-                error: closeReason || "Live WebSocket invalid argument (1007)",
-              })
-            );
-          } else {
-            clientWs.send(JSON.stringify({ type: "sessionClosed", reason: closeReason }));
-          }
+          },
+          onerror: (err: any) => {
+            // The SDK reports the failure through onclose or a rejected connect()
+            console.warn("Live session warning:", String(err?.message || err || ""));
+          },
         },
-        onerror: (err: any) => {
-          if (myToken !== activeSessionToken || isReplacingSession) return;
-          const errMsg = String(err?.message || err || "");
-          console.warn("Live session warning:", errMsg);
-          if (clientWs.readyState !== WebSocket.OPEN) return;
-          if (isGeminiKeyErrorMessage(errMsg)) {
-            markGeminiKeyExpiredAndFallback(opts.keyToUse);
-            clientWs.send(
-              JSON.stringify({
-                type: "apiKeyExpired",
-                error: "API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
-              })
-            );
-          } else {
-            clientWs.send(
-              JSON.stringify({
-                type: "error",
-                error: errMsg || "Live WebSocket error",
-              })
-            );
-          }
-        },
+      });
+      activate();
+      if (clientWs.readyState !== WebSocket.OPEN) {
+        // The caller hung up while the session was being set up
+        try {
+          session.close();
+        } catch {}
+        throw new Error("Caller disconnected");
+      }
+      return session;
+    };
+
+    return connectWithVariants(
+      {
+        model: liveModel,
+        systemInstruction: opts.systemInstruction,
+        language: opts.language,
+        voiceId: opts.voiceId,
+        useDirectVoiceField: opts.isReplicated,
+        resumeHandle: opts.resumeHandle,
+        silenceMs: getLiveVadSilenceMs(),
+        customVocabulary: TASHKENT_CUSTOM_VOCABULARY,
+        functionDeclarations: isSuperTaxi
+          ? [dispatchTaxiOrderDeclaration]
+          : isRealEstate
+          ? [saveLeadDeclaration]
+          : undefined,
       },
+      opts.isReplicated,
+      connect
+    );
+  };
+
+  /** Moves on to the next API key once; `keyError` is set when the current key is already known to be bad. */
+  const openLiveSessionWithKeyFallback = async (opts: OpenLiveOptions, keyError?: string): Promise<any> => {
+    let failure: unknown = keyError ? new Error(keyError) : null;
+    if (!failure) {
+      try {
+        return await openLiveSession(opts);
+      } catch (err: any) {
+        if (!isGeminiKeyErrorMessage(String(err?.message || err))) throw err;
+        failure = err;
+      }
+    }
+    const fallbackKey = markGeminiKeyExpiredAndFallback(opts.keyToUse);
+    if (!fallbackKey || fallbackKey === opts.keyToUse) throw failure;
+    activeLiveKey = fallbackKey;
+    return openLiveSession({ ...opts, keyToUse: fallbackKey });
+  };
+
+  const reportLiveFailure = (err: any) => {
+    const message = String(err?.message || err || "");
+    console.warn("Live connect failed:", message);
+    if (isGeminiKeyErrorMessage(message)) {
+      sendToClient({
+        type: "apiKeyExpired",
+        error: "API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
+      });
+    } else if (currentVoiceIsReplicated) {
+      sendToClient({ type: "useClonedTtsMode", reason: "live_replicated_rejected", voiceId: currentVoiceId });
+    } else {
+      sendToClient({ type: "sessionClosed", failed: true });
+    }
+  };
+
+  const operatorNameFor = (language: "uz" | "ru") => {
+    const isFemale = currentVoiceGender === "female";
+    if (!isFemale) return language === "ru" ? "Шохрух" : "Shohrux";
+    if (isSuperTaxi) return language === "ru" ? "Мадина" : "Madina";
+    return language === "ru" ? "Малика" : "Malika";
+  };
+
+  const instructionFor = (language: "uz" | "ru", conversationRecap?: string) =>
+    buildLivePersonaSystemInstruction({
+      persona: currentPersona,
+      language,
+      topic: currentTopic,
+      operatorName: operatorNameFor(language),
+      isFemaleVoice: currentVoiceGender === "female",
+      greetingAlreadyPlayed: true,
+      conversationRecap,
     });
 
-    return session;
+  /**
+   * Opens a new Live session under the same call. The old one keeps running until the new
+   * one is ready, so a failure leaves the call as it was. No credit is charged.
+   */
+  const replaceSession = async (
+    reason: "go_away" | "language_switch",
+    language: "uz" | "ru",
+    leadSnapshot?: Record<string, any>
+  ): Promise<boolean> => {
+    if (isReplacingSession) return false;
+    isReplacingSession = true;
+    sendToClient({ type: "sessionReconnecting", reason });
+    const prevSession = liveSession;
+    const base = {
+      language,
+      voiceId: currentVoiceId,
+      isReplicated: currentVoiceIsReplicated,
+      keyToUse: activeLiveKey,
+    };
+    try {
+      let nextSession: any = null;
+      if (reason === "go_away" && sessionResumeHandle) {
+        try {
+          nextSession = await openLiveSession({
+            ...base,
+            systemInstruction: instructionFor(language),
+            resumeHandle: sessionResumeHandle,
+          });
+        } catch (resumeErr: any) {
+          console.warn("Session resumption failed, starting from a recap:", resumeErr?.message || resumeErr);
+        }
+      }
+      if (!nextSession) {
+        nextSession = await openLiveSession({
+          ...base,
+          systemInstruction: instructionFor(language, buildConversationRecap(leadSnapshot)),
+        });
+        sessionResumeHandle = undefined;
+      }
+      liveSession = nextSession;
+      isAgentGeneratingTurn = false;
+      agentSpokeThisTurn = false;
+      try {
+        prevSession?.close?.();
+      } catch {}
+      sendToClient({ type: "sessionResumed" });
+      return true;
+    } catch (err: any) {
+      // The old session ended while the new one was failing to start
+      if (!liveSession) reportLiveFailure(err);
+      else sendToClient({ type: "sessionResumed" });
+      throw err;
+    } finally {
+      isReplacingSession = false;
+    }
   };
 
   clientWs.on("message", async (rawMessage) => {
@@ -11238,7 +11254,9 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
         isAgentGeneratingTurn = false;
         lastUserTranscript = "";
         currentTurnAgentText = "";
-        taxiOrderDispatched = false;
+        agentSpokeThisTurn = false;
+        stopTurnTimers();
+        taxi = new TaxiOrderTracker();
         sessionResumeHandle = undefined;
         recentTranscriptTurns.length = 0;
         latestLeadState = {};
@@ -11261,6 +11279,10 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
                 fallbackVoice: resolvedVoiceId,
               })
             );
+          } else if (isSuperTaxi) {
+            // Orders are placed by a Live function call, which the cloned TTS mode doesn't have
+            resolvedVoiceId = "Aoede";
+            sendToClient({ type: "voiceNotice", code: "taxi_standard_voice", fallbackVoice: resolvedVoiceId });
           } else if (voiceType === "prompted") {
             // Designed/prompted voices are not supported in Live API -> route directly to TTS mode
             clientWs.send(
@@ -11271,8 +11293,8 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
               })
             );
             return;
-          } else if (!isLiveReplicatedVoiceAllowed()) {
-            // Tier-3 flag disabled -> route directly to cloned TTS mode without trial-and-fail Live error
+          } else if (!isLiveReplicatedVoiceAllowed() || !supportsExtendedLive(getLiveCallModel())) {
+            // Tier-3 flag disabled, or a model without cloned voices -> route directly to cloned TTS mode without trial-and-fail Live error
             clientWs.send(
               JSON.stringify({
                 type: "useClonedTtsMode",
@@ -11303,27 +11325,17 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
           }
         }
 
-        currentVoiceId = resolvedVoiceId;
-        currentVoiceIsReplicated = useReplicatedInLive;
+        // A replaced private voice must not keep the gender of the voice that was asked for
+        const wasReplaced = voiceAccess.isCustomVoice && !useReplicatedInLive;
         const inferredFemale =
-          voiceGender === "female" ||
-          (voiceGender !== "male" && isFemaleVoiceName(resolvedVoiceId));
+          (!wasReplaced && voiceGender === "female") ||
+          ((wasReplaced || voiceGender !== "male") && isFemaleVoiceName(resolvedVoiceId));
+        currentVoiceId = useReplicatedInLive
+          ? resolvedVoiceId
+          : voiceForModel(getLiveCallModel(), resolvedVoiceId, inferredFemale);
+        currentVoiceIsReplicated = useReplicatedInLive;
         currentVoiceGender = inferredFemale ? "female" : "male";
-        currentOperatorName = isSuperTaxi
-          ? currentLang === "ru"
-            ? inferredFemale
-              ? "Мадина"
-              : "Шохрух"
-            : inferredFemale
-            ? "Madina"
-            : "Shohrux"
-          : inferredFemale
-          ? currentLang === "ru"
-            ? "Малика"
-            : "Malika"
-          : currentLang === "ru"
-          ? "Шохрух"
-          : "Shohrux";
+        currentOperatorName = operatorNameFor(currentLang);
 
         currentSystemInstruction = buildLivePersonaSystemInstruction({
           persona: currentPersona,
@@ -11360,11 +11372,11 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
         }
 
         try {
-          liveSession = await openLiveSession({
+          liveSession = await openLiveSessionWithKeyFallback({
             systemInstruction: currentSystemInstruction,
             language: currentLang,
             voiceId: currentVoiceId,
-            useDirectVoiceField: currentVoiceIsReplicated,
+            isReplicated: currentVoiceIsReplicated,
             keyToUse: activeLiveKey,
           });
 
@@ -11431,36 +11443,8 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
             }, 350);
           }
         } catch (sessionErr: any) {
-          const errMsg = String(sessionErr?.message || sessionErr || "");
-          console.warn("Live direct connect error:", errMsg);
           liveSession = null;
-
-          if (clientWs.readyState === WebSocket.OPEN) {
-            if (isGeminiKeyErrorMessage(errMsg)) {
-              markGeminiKeyExpiredAndFallback();
-              clientWs.send(
-                JSON.stringify({
-                  type: "apiKeyExpired",
-                  error: "API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
-                })
-              );
-            } else if (currentVoiceIsReplicated) {
-              clientWs.send(
-                JSON.stringify({
-                  type: "useClonedTtsMode",
-                  reason: "live_replicated_rejected",
-                  voiceId: currentVoiceId,
-                })
-              );
-            } else {
-              clientWs.send(
-                JSON.stringify({
-                  type: "error",
-                  error: errMsg || "Failed to connect to Live API",
-                })
-              );
-            }
-          }
+          reportLiveFailure(sessionErr);
         }
       } else if (data.type === "switchLanguage" && liveSession) {
         const targetLang: "uz" | "ru" = data.language === "ru" ? "ru" : "uz";
@@ -11468,120 +11452,34 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
           clientWs.send(JSON.stringify({ type: "languageSwitched", language: targetLang, mode: "noop" }));
           return;
         }
-        currentLang = targetLang;
-        const recap = buildConversationRecap(data.leadSnapshot);
-        currentOperatorName = isSuperTaxi
-          ? currentLang === "ru"
-            ? currentVoiceGender === "female"
-              ? "Мадина"
-              : "Шохрух"
-            : currentVoiceGender === "female"
-            ? "Madina"
-            : "Shohrux"
-          : currentVoiceGender === "female"
-          ? currentLang === "ru"
-            ? "Малика"
-            : "Malika"
-          : currentLang === "ru"
-          ? "Шохрух"
-          : "Shohrux";
-
-        currentSystemInstruction = buildLivePersonaSystemInstruction({
-          persona: currentPersona,
-          language: currentLang,
-          topic: currentTopic,
-          operatorName: currentOperatorName,
-          isFemaleVoice: currentVoiceGender === "female",
-          greetingAlreadyPlayed: true,
-          conversationRecap: recap,
-        });
-
-        const switchMode = getLiveLangSwitchMode();
-        if (switchMode === "context_update" && typeof liveSession.sendContextUpdate === "function") {
-          try {
-            liveSession.sendContextUpdate({ systemInstruction: currentSystemInstruction });
-            clientWs.send(
-              JSON.stringify({
-                type: "languageSwitched",
-                language: currentLang,
-                mode: "context_update",
-              })
-            );
-          } catch (ctxErr: any) {
-            console.warn("sendContextUpdate warning, falling back to reconnect:", ctxErr?.message || ctxErr);
-            // Fall through to reconnect
-            isReplacingSession = true;
-            clientWs.send(JSON.stringify({ type: "sessionReconnecting", reason: "language_switch" }));
-            const prevSession = liveSession;
-            sessionResumeHandle = undefined;
-            try {
-              const nextSession = await openLiveSession({
-                systemInstruction: currentSystemInstruction,
-                language: currentLang,
-                voiceId: currentVoiceId,
-                useDirectVoiceField: currentVoiceIsReplicated,
-                keyToUse: activeLiveKey,
-              });
-              liveSession = nextSession;
-              isReplacingSession = false;
-              try {
-                prevSession?.close?.();
-              } catch {}
-              clientWs.send(
-                JSON.stringify({
-                  type: "languageSwitched",
-                  language: currentLang,
-                  mode: "reconnect",
-                })
-              );
-            } catch (reconnErr: any) {
-              isReplacingSession = false;
-              clientWs.send(
-                JSON.stringify({
-                  type: "error",
-                  error: reconnErr?.message || "Language switch reconnect failed",
-                })
-              );
+        let mode = "context_update";
+        try {
+          if (
+            getLiveLangSwitchMode() === "context_update" &&
+            supportsExtendedLive(getLiveCallModel()) &&
+            !isReplacingSession
+          ) {
+            liveSession.sendContextUpdate({
+              systemInstruction: instructionFor(targetLang, buildConversationRecap(data.leadSnapshot)),
+            });
+          } else {
+            // Default clean-pronunciation path: only a new session can change speechConfig.languageCode
+            mode = "reconnect";
+            if (!(await replaceSession("language_switch", targetLang, data.leadSnapshot))) {
+              mode = "failed";
             }
           }
-        } else {
-          // Default clean-pronunciation path: reconnect Live session with new speechConfig.languageCode + recap
-          isReplacingSession = true;
-          clientWs.send(JSON.stringify({ type: "sessionReconnecting", reason: "language_switch" }));
-          const prevSession = liveSession;
-          sessionResumeHandle = undefined;
-          try {
-            const nextSession = await openLiveSession({
-              systemInstruction: currentSystemInstruction,
-              language: currentLang,
-              voiceId: currentVoiceId,
-              useDirectVoiceField: currentVoiceIsReplicated,
-              keyToUse: activeLiveKey,
-            });
-            liveSession = nextSession;
-            isReplacingSession = false;
-            try {
-              prevSession?.close?.();
-            } catch {}
-            clientWs.send(
-              JSON.stringify({
-                type: "languageSwitched",
-                language: currentLang,
-                mode: "reconnect",
-              })
-            );
-          } catch (reconnErr: any) {
-            isReplacingSession = false;
-            clientWs.send(
-              JSON.stringify({
-                type: "error",
-                error: reconnErr?.message || "Language switch reconnect failed",
-              })
-            );
-          }
+        } catch (switchErr: any) {
+          console.warn("Language switch failed:", switchErr?.message || switchErr);
+          mode = "failed";
         }
+        if (mode !== "failed") {
+          currentLang = targetLang;
+          currentOperatorName = operatorNameFor(currentLang);
+        }
+        sendToClient({ type: "languageSwitched", language: currentLang, mode });
       } else if (data.type === "audio" && data.audio && liveSession && !isReplacingSession) {
-        if (isSuperTaxi && (isAgentGeneratingTurn || taxiOrderDispatched)) {
+        if (isSuperTaxi && isAgentGeneratingTurn) {
           return;
         }
         liveSession.sendRealtimeInput({
@@ -11608,11 +11506,8 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
   });
 
   clientWs.on("close", async () => {
-    if (turnEndFallbackTimer) {
-      clearTimeout(turnEndFallbackTimer);
-      turnEndFallbackTimer = null;
-    }
-    activeSessionToken++;
+    stopTurnTimers();
+    activeSessionToken = 0;
     if (liveSession) {
       try {
         await liveSession.close();

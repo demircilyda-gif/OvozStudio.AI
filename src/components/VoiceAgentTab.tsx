@@ -1356,6 +1356,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
           token ? `?token=${encodeURIComponent(token)}` : ''
         }`;
 
+        let lastCallerSpeechAt = 0;
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 
@@ -1397,6 +1398,14 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             }
 
             if (msg.type === 'voiceNotice') {
+              if (msg.code === 'taxi_standard_voice') {
+                setApiKeyNotice(
+                  lang === 'uz'
+                    ? "SuperTaksi hozircha faqat standart ovoz bilan ishlaydi."
+                    : 'SuperTaksi пока работает только со стандартным голосом.'
+                );
+                return;
+              }
               setApiKeyNotice(
                 lang === 'uz'
                   ? "Tanlangan shaxsiy ovozga ruxsat yo'q — standart operator ovozi ulandi."
@@ -1429,6 +1438,13 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
               activeCallLangRef.current = nextLang;
               setIsSwitchingLang(false);
               setIsSessionReconnecting(false);
+              if (msg.mode === 'failed') {
+                setCallErrorMessage(
+                  lang === 'uz'
+                    ? "Tilni almashtirib bo'lmadi, suhbat avvalgi tilda davom etadi."
+                    : 'Не удалось сменить язык, разговор продолжается на прежнем.'
+                );
+              }
               return;
             }
 
@@ -1539,15 +1555,20 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                   const silentFrame = new Float32Array(1024);
 
                   const processMicFrame = (inputData: Float32Array) => {
-                    if (isMutedRef.current || ws.readyState !== WebSocket.OPEN) return;
+                    if (ws.readyState !== WebSocket.OPEN) return;
+
+                    // A muted call still sends silence: Google drops a session after 120 s without audio
+                    if (isMutedRef.current) {
+                      ws.send(JSON.stringify({ type: 'audio', audio: float32ToPcm16Base64(silentFrame) }));
+                      return;
+                    }
 
                     // For SuperTaxi IVR only: block mic while greeting or operator confirmation is playing
                     if (
                       isSuperTaxiCall &&
                       (isGreetingPlayingRef.current ||
                         agentSpeakingRef.current ||
-                        activeSourcesRef.current.length > 0 ||
-                        taxiOrderConfirmedRef.current)
+                        activeSourcesRef.current.length > 0)
                     ) {
                       return;
                     }
@@ -1666,6 +1687,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                 setTimeout(() => setLiveLeadUpdateToast(null), 4000);
               }
             } else if (msg.type === 'userTranscript' && msg.text) {
+              lastCallerSpeechAt = Date.now();
               setTranscriptLines((prev) => {
                 const last = prev[prev.length - 1];
                 if (last && last.sender === 'user' && Date.now() - Number(last.id.split('-')[1] || 0) < 4000) {
@@ -1698,7 +1720,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                 callDurationSec: callDuration,
                 estimatedCostUsd: '$0.0015',
                 estimatedCostUzs: "20 so'm",
-                status: 'driver_assigned',
+                status: 'accepted',
                 timestamp: msg.order.timestamp || new Date().toLocaleTimeString('uz-UZ'),
               }));
             } else if (msg.type === 'text' && msg.text) {
@@ -1726,32 +1748,31 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                 ];
               });
             } else if (msg.type === 'turnComplete') {
-              if (isSuperTaxiCall && (msg.taxiOrderDispatched || taxiOrderConfirmedRef.current)) {
-                taxiOrderConfirmedRef.current = true;
+              // The server sets endCall only after the caller has heard the confirmation
+              if (isSuperTaxiCall && msg.endCall) {
                 if (autoDisconnectTimerRef.current) clearTimeout(autoDisconnectTimerRef.current);
 
-                const waitStart = Date.now();
-                const waitForConfirmationPlayback = () => {
+                const startedAt = Date.now();
+                let quietSince = startedAt;
+                const hangUpWhenQuiet = () => {
                   const ctx = outputAudioCtxRef.current;
                   if (ctx && ctx.state === 'suspended') {
                     ctx.resume().catch(() => {});
                   }
+                  const now = Date.now();
                   const remainingSec = ctx ? Math.max(0, nextPlaybackTimeRef.current - ctx.currentTime) : 0;
-                  const hasActiveBuffers = activeSourcesRef.current.length > 0 || remainingSec > 0.08;
-                  const elapsedMs = Date.now() - waitStart;
+                  if (activeSourcesRef.current.length > 0 || remainingSec > 0.08) quietSince = now;
 
-                  if (hasActiveBuffers && elapsedMs < 18000) {
-                    autoDisconnectTimerRef.current = setTimeout(waitForConfirmationPlayback, 250);
-                  } else {
-                    autoDisconnectTimerRef.current = setTimeout(() => {
-                      cleanupCall();
-                      setCallStatus('ended');
-                    }, 900);
+                  // Leave time to correct the address, and longer once the caller has started speaking
+                  const graceMs = lastCallerSpeechAt > startedAt ? 10000 : 4000;
+                  if (now - quietSince >= graceMs || now - startedAt > 45000) {
+                    cleanupCall();
+                    setCallStatus('ended');
+                    return;
                   }
+                  autoDisconnectTimerRef.current = setTimeout(hangUpWhenQuiet, 250);
                 };
-
-                // Start polling after 400ms to ensure all audio chunks for the turn are scheduled
-                autoDisconnectTimerRef.current = setTimeout(waitForConfirmationPlayback, 400);
+                autoDisconnectTimerRef.current = setTimeout(hangUpWhenQuiet, 400);
               }
             } else if (msg.type === 'interrupted') {
               if (!isSuperTaxiCall) {
@@ -1777,9 +1798,18 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             } else if (msg.type === 'error') {
               setCallErrorMessage(msg.error || 'Live call error');
             } else if (msg.type === 'sessionClosed') {
-              if (callStatusRef.current === 'calling') {
-                setCallStatus('idle');
-              }
+              const wasConnected = callStatusRef.current === 'connected';
+              cleanupCall();
+              setCallStatus(wasConnected ? 'ended' : 'idle');
+              setCallErrorMessage(
+                wasConnected
+                  ? lang === 'uz'
+                    ? "Aloqa uzildi, qo'ng'iroq yakunlandi. Qayta qo'ng'iroq qilishingiz mumkin."
+                    : 'Соединение прервалось, звонок завершён. Можно позвонить ещё раз.'
+                  : lang === 'uz'
+                  ? "Jonli aloqaga ulanib bo'lmadi. Birozdan so'ng qayta urinib ko'ring."
+                  : 'Не удалось начать живой звонок. Попробуйте ещё раз чуть позже.'
+              );
             }
           } catch (parseErr) {
             console.warn('WS message parse warning:', parseErr);
@@ -1801,6 +1831,14 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
         ws.onclose = () => {
           if (callStatusRef.current === 'calling') {
             setCallStatus('idle');
+          } else if (callStatusRef.current === 'connected') {
+            cleanupCall();
+            setCallStatus('ended');
+            setCallErrorMessage(
+              lang === 'uz'
+                ? "Server bilan aloqa uzildi, qo'ng'iroq yakunlandi."
+                : 'Связь с сервером прервалась, звонок завершён.'
+            );
           }
         };
       } catch (err: any) {
@@ -1811,7 +1849,9 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
     };
 
     // Route custom voices directly to streaming TTS when Live replicated access is off (no trial-and-fail error)
+    // SuperTaksi always stays on Live: only there can the operator place an order
     const shouldRouteDirectlyToTts =
+      selectedPersona !== 'supertaxi_ivr' &&
       selectedVoiceMeta.isCustom &&
       (!tier3LiveClonedEnabled || selectedVoiceMeta.voiceType === 'prompted');
 
@@ -2018,8 +2058,8 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
     supertaxi_ivr: {
       titleUz: "🚕 SuperTaksi IVR Dispetcheri (UZ / RU)",
       titleRu: '🚕 SuperTaksi IVR Оператор (UZ / RU)',
-      descUz: "Mijozdan manzil va mo'ljalni qabul qiladi, buyurtmani tasdiqlab haydovchini biriktiradi va qo'ng'iroqni avtomatik yakunlaydi.",
-      descRu: 'Принимает адрес и ориентир на узбекском или русском языке, оформляет заказ водителю и автоматически завершает звонок.',
+      descUz: "Mijozdan manzil va mo'ljalni qabul qiladi, buyurtmani tasdiqlaydi (demo) va qo'ng'iroqni avtomatik yakunlaydi.",
+      descRu: 'Принимает адрес и ориентир на узбекском или русском языке, подтверждает заказ (демо) и автоматически завершает звонок.',
       badge: 'IVR • UZ / RU',
       icon: Navigation,
     },
@@ -2106,8 +2146,8 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             <p className="text-xs sm:text-sm text-[#5D594E] mt-1.5 max-w-2xl leading-relaxed">
               {selectedPersona === 'supertaxi_ivr'
                 ? lang === 'uz'
-                  ? "Mijoz manzil yoki mo'ljalni aytadi — dispetcher buyurtmani rasmiylashtiradi, haydovchi kartasini yaratadi va qo'ng'iroqni avtomatik yakunlaydi. Suhbat davomida UZ/RU tilini almashtirish mumkin."
-                  : 'Клиент называет адрес или ориентир — диспетчер оформляет заказ на узбекском или русском языке, формирует карточку водителю и автоматически завершает вызов.'
+                  ? "Mijoz manzil yoki mo'ljalni aytadi — dispetcher demo buyurtma kartasini to'ldiradi va qo'ng'iroqni avtomatik yakunlaydi. Suhbat davomida UZ/RU tilini almashtirish mumkin."
+                  : 'Клиент называет адрес или ориентир — диспетчер на узбекском или русском языке заполняет карточку демо-заказа и автоматически завершает вызов.'
                 : lang === 'uz'
                 ? "Tabiiy ovozli telefon muloqoti: tanlangan tembr, jonli transkript, UZ/RU tilini almashtirish va avtomatik CRM lead-kartasi."
                 : 'Естественный голосовой диалог по телефону: выбор голоса из каталога, живой транскрипт, переключение языка UZ/RU и автоматическая фиксация лида в CRM.'}
