@@ -18,7 +18,7 @@ import {
   InteractionStatus,
 } from "@google/genai";
 import { YoutubeTranscript } from "youtube-transcript";
-import { extractMediaAudio } from "./server/services/mediaExtractor.ts";
+import { assertSafeUrl, safeDownload, UnsafeUrlError } from "./server/safeFetch.ts";
 import { runMediaDubbingPipeline, getPipelineLogs } from "./server/services/mediaPipeline.ts";
 import { normalizeUzbekSpeech } from "./src/utils/uzbekNormalizer.ts";
 import {
@@ -4617,6 +4617,18 @@ QAT'IY JSON FORMATIDA QAYTARING:
   }
 });
 
+/** Answers 400 and returns true when a user's link must not be fetched by the server. */
+async function rejectUnsafeUrl(url: unknown, res: express.Response): Promise<boolean> {
+  try {
+    await assertSafeUrl(String(url).trim());
+    return false;
+  } catch (err) {
+    if (!(err instanceof UnsafeUrlError)) throw err;
+    res.status(400).json({ error: err.message });
+    return true;
+  }
+}
+
 /**
  * Endpoint to analyze video links (YouTube, Shorts, Instagram Reels, TikTok, Direct MP4)
  */
@@ -4628,6 +4640,7 @@ app.post("/api/voiceover/fetch-media-url", requireCreditBalance(1), async (req, 
     }
 
     const trimmedUrl = url.trim();
+    if (await rejectUnsafeUrl(trimmedUrl, res)) return;
 
     // Determine embed URL for preview if applicable
     let embedUrl: string | null = null;
@@ -4856,6 +4869,7 @@ app.post("/api/voiceover/process-pipeline", requireCreditBalance(1), async (req,
     if (!url && !mediaBase64) {
       return res.status(400).json({ error: "Havola (URL) yoki fayl ma'lumoti yuborilmadi." });
     }
+    if (url && (await rejectUnsafeUrl(url, res))) return;
 
     const result = await runMediaDubbingPipeline(
       {
@@ -9694,6 +9708,8 @@ app.post("/api/podcast/analyze-document", requireCreditBalance(1), async (req, r
     let autoFetchedMediaMimeType: string | null = null;
 
     if (sourceUrl && sourceUrl.startsWith("http")) {
+      if (await rejectUnsafeUrl(sourceUrl, res)) return;
+
       // 1. YOUTUBE (Transcripts & Subtitles Extraction)
       if (/youtube\.com|youtu\.be/i.test(sourceUrl)) {
         try {
@@ -9812,11 +9828,13 @@ ${sourceText ? `Qo'shimcha izoh:\n${sourceText}` : ''}`;
               // Download audio stream directly so Gemini hears the actual speech
               if (audioUrl) {
                 try {
-                  const mediaRes = await fetch(audioUrl, { signal: AbortSignal.timeout(9000) });
-                  if (mediaRes.ok) {
-                    const arrayBuf = await mediaRes.arrayBuffer();
-                    const buf = Buffer.from(arrayBuf);
-                    if (buf.length > 0 && buf.length < 25 * 1024 * 1024) {
+                  const media = await safeDownload(audioUrl, {
+                    maxBytes: 25 * 1024 * 1024,
+                    timeoutMs: 9000,
+                  });
+                  if (media.ok) {
+                    const buf = media.body;
+                    if (buf.length > 0) {
                       autoFetchedMediaBase64 = buf.toString("base64");
                       autoFetchedMediaMimeType = audioUrl.includes(".mp3") ? "audio/mp3" : "video/mp4";
                     }
@@ -9878,12 +9896,13 @@ ${sourceText ? `Foydalanuvchi izohi: ${sourceText}` : ""}`;
       // 4. WEB ARTICLES & SITES (Kun.uz, Gazeta.uz, BBC, Medium, etc.)
       else {
         try {
-          const fetchRes = await fetch(sourceUrl, {
+          const page = await safeDownload(sourceUrl, {
+            maxBytes: 5 * 1024 * 1024,
+            timeoutMs: 5000,
             headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
-            signal: AbortSignal.timeout(5000),
           });
-          if (fetchRes.ok) {
-            const html = await fetchRes.text();
+          if (page.ok) {
+            const html = page.body.toString("utf8");
             const stripped = html
               .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
               .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "")

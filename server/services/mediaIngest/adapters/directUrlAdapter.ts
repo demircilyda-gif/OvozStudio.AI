@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { BaseMediaAdapter, type AdapterResult } from "./baseAdapter.ts";
 import type { MediaPlatform } from "../types.ts";
+import { safeDownload, UnsafeUrlError } from "../../../safeFetch.ts";
 
 export class DirectUrlAdapter extends BaseMediaAdapter {
   readonly name = "DirectUrlAdapter";
@@ -11,63 +12,14 @@ export class DirectUrlAdapter extends BaseMediaAdapter {
   }
 
   async fetchMedia(url: string, destinationPath: string): Promise<AdapterResult> {
-    const val = this.validateUrl(url);
-    if (!val.valid) {
-      return {
-        success: false,
-        bytes: 0,
-        state: "source_unavailable",
-        error: val.reason,
-      };
-    }
-
     try {
-      let currentUrl = url;
-      let hops = 0;
-      let response: Response;
-
-      while (true) {
-        response = await fetch(currentUrl, {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-          },
-          redirect: "manual",
-        });
-
-        if (response.status >= 300 && response.status < 400) {
-          hops++;
-          if (hops > 3) {
-            return {
-              success: false,
-              bytes: 0,
-              state: "provider_failed",
-              error: "Juda ko'p qayta yo'naltirishlar (max 3).",
-            };
-          }
-          const location = response.headers.get("location");
-          if (!location) {
-            return {
-              success: false,
-              bytes: 0,
-              state: "provider_failed",
-              error: "Qayta yo'naltirish manzili topilmadi.",
-            };
-          }
-          const nextUrl = new URL(location, currentUrl).toString();
-          const redirectVal = this.validateUrl(nextUrl);
-          if (!redirectVal.valid) {
-            return {
-              success: false,
-              bytes: 0,
-              state: "source_unavailable",
-              error: `Xavfsizlik: Qayta yo'naltirish manzili ruxsat etilmagan (${redirectVal.reason})`,
-            };
-          }
-          currentUrl = nextUrl;
-          continue;
-        }
-        break;
-      }
+      const response = await safeDownload(url, {
+        maxBytes: 80 * 1024 * 1024,
+        timeoutMs: 60_000,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        },
+      });
 
       if (!response.ok) {
         return {
@@ -78,18 +30,7 @@ export class DirectUrlAdapter extends BaseMediaAdapter {
         };
       }
 
-      const contentLength = response.headers.get("content-length");
-      if (contentLength && parseInt(contentLength, 10) > 85 * 1024 * 1024) {
-        return {
-          success: false,
-          bytes: 0,
-          state: "provider_failed",
-          error: "Fayl hajmi 80 MB limitidan oshib ketdi.",
-        };
-      }
-
-      const arrayBuf = await response.arrayBuffer();
-      const buffer = Buffer.from(arrayBuf);
+      const buffer = response.body;
 
       if (buffer.length < 500) {
         return {
@@ -107,6 +48,9 @@ export class DirectUrlAdapter extends BaseMediaAdapter {
         state: "media_ready",
       };
     } catch (err: any) {
+      if (err instanceof UnsafeUrlError) {
+        return { success: false, bytes: 0, state: "source_unavailable", error: err.message };
+      }
       return {
         success: false,
         bytes: 0,

@@ -3,6 +3,7 @@ import path from "node:path";
 import { BaseMediaAdapter, type AdapterResult } from "./baseAdapter.ts";
 import type { MediaPlatform, IngestJobState } from "../types.ts";
 import { execAsync, sanitizeLogOutput } from "../audioVerifier.ts";
+import { detectMediaPlatform } from "../platform.ts";
 import { resolveFfmpegPath } from "../../../utils/ffmpegBinary.ts";
 
 export class YtDlpAdapter extends BaseMediaAdapter {
@@ -19,9 +20,14 @@ export class YtDlpAdapter extends BaseMediaAdapter {
   }
 
   async fetchMedia(url: string, destinationPath: string): Promise<AdapterResult> {
-    const val = this.validateUrl(url);
-    if (!val.valid) {
-      return { success: false, bytes: 0, state: "source_unavailable", error: val.reason };
+    // yt-dlp opens its own connections, so it only gets links to the known platforms.
+    if (!this.canHandle(url, detectMediaPlatform(url))) {
+      return {
+        success: false,
+        bytes: 0,
+        state: "source_unavailable",
+        error: "Ushbu havola qo'llab-quvvatlanadigan platformaga tegishli emas.",
+      };
     }
 
     if (!fs.existsSync(this.binaryPath)) {
@@ -35,9 +41,12 @@ export class YtDlpAdapter extends BaseMediaAdapter {
 
     // Use yt-dlp with node js-runtime, audio-first selector, direct file output
     const args = [
+      "--ignore-config",
+      // The generic extractor would fetch any address a page redirects to.
+      "--use-extractors", "default,-generic",
       "--no-warnings",
       "--no-playlist",
-      "--js-runtimes", "node:/usr/local/bin/node",
+      "--js-runtimes", `node:${process.execPath}`,
       "-f", "ba/b/bestaudio/best",
       ...(resolveFfmpegPath() ? ["--ffmpeg-location", resolveFfmpegPath()!] : []),
       "--max-filesize", "80M",
