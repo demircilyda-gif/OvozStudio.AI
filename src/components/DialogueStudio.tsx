@@ -418,6 +418,24 @@ const getDialogueDraftKey = (uid?: string | null) =>
 const getDialogueHistoryKey = (uid?: string | null) =>
   uid ? `ovozstudio_dialogue_history_v2_${uid}` : null;
 
+const ensureUniqueTurnIds = (list: DialogueTurn[]): DialogueTurn[] => {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const seen = new Set<string>();
+  return list.map((turn, idx) => {
+    const rawId = typeof turn?.id === 'string' ? turn.id.trim() : '';
+    let nextId = rawId || `turn-${idx + 1}`;
+    if (seen.has(nextId)) {
+      let suffix = 2;
+      while (seen.has(`${nextId}-${suffix}`)) {
+        suffix += 1;
+      }
+      nextId = `${nextId}-${suffix}`;
+    }
+    seen.add(nextId);
+    return nextId === turn?.id ? turn : { ...turn, id: nextId };
+  });
+};
+
 export const DialogueStudio: React.FC<DialogueStudioProps> = ({
   voices,
   userClonedVoiceId,
@@ -711,7 +729,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
   // Turns — Starts EMPTY by default (or from initialTurns if passed from DocumentModal)
   const [turns, setTurns] = useState<DialogueTurn[]>(() => {
-    if (initialTurns && initialTurns.length > 0) return initialTurns;
+    if (initialTurns && initialTurns.length > 0) return ensureUniqueTurnIds(initialTurns);
     return [];
   });
 
@@ -960,7 +978,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       if (!user?.uid) {
         // Logged out / guest -> completely empty workspace and history
         setStoryboardTextRu('');
-        setTurns(initialTurns && initialTurns.length > 0 ? initialTurns : []);
+        setTurns(initialTurns && initialTurns.length > 0 ? ensureUniqueTurnIds(initialTurns) : []);
         setNoSpeechIntervals([]);
         setTopic(initialTopic || '');
         setEstimatedCostUsd(0);
@@ -1008,9 +1026,9 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         setStoryboardTextRu(typeof loadedDraft.storyboardTextRu === 'string' ? loadedDraft.storyboardTextRu : '');
         setTurns(
           initialTurns && initialTurns.length > 0
-            ? initialTurns
+            ? ensureUniqueTurnIds(initialTurns)
             : Array.isArray(loadedDraft.turns)
-            ? loadedDraft.turns
+            ? ensureUniqueTurnIds(loadedDraft.turns)
             : []
         );
         setNoSpeechIntervals(Array.isArray(loadedDraft.noSpeechIntervals) ? loadedDraft.noSpeechIntervals : []);
@@ -1053,7 +1071,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       } else {
         // New or different account that hasn't entered anything -> completely EMPTY!
         setStoryboardTextRu('');
-        setTurns(initialTurns && initialTurns.length > 0 ? initialTurns : []);
+        setTurns(initialTurns && initialTurns.length > 0 ? ensureUniqueTurnIds(initialTurns) : []);
         setNoSpeechIntervals([]);
         setTopic(initialTopic || '');
         setEstimatedCostUsd(0);
@@ -1604,7 +1622,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       `Дубляж (${projectTurns.length} реплик)`;
 
     const newItem: SavedDialogueHistoryItem = {
-      id: `dub-${Date.now()}`,
+      id: `dub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       ownerUid: user.uid,
       ownerEmail: user.email || '',
       title: projectTitle,
@@ -1643,7 +1661,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
   const handleLoadHistoryItem = (item: SavedDialogueHistoryItem) => {
     if (!user?.uid || item.ownerUid !== user.uid) return;
     setStoryboardTextRu(item.storyboardTextRu || '');
-    setTurns(item.turns || []);
+    setTurns(ensureUniqueTurnIds(item.turns || []));
     setNoSpeechIntervals(item.noSpeechIntervals || []);
     setTopic(item.title || '');
     setSpeaker1Name(item.speaker1Name || 'Спикер 1 (Ж)');
@@ -1700,7 +1718,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
   useEffect(() => {
     if (initialTurns && initialTurns.length > 0) {
-      setTurns(initialTurns);
+      setTurns(ensureUniqueTurnIds(initialTurns));
     }
   }, [initialTurns]);
 
@@ -2090,7 +2108,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       setPronunciationDictionary(normalizePronunciationDictionary(result.pronunciationDictionary));
     }
 
-    setTurns(resolvedImport.turns);
+    setTurns(ensureUniqueTurnIds(resolvedImport.turns));
     setNoSpeechIntervals(result.noSpeechIntervals);
     const liveVideoMetaDur =
       dubVideoRef.current && Number.isFinite(dubVideoRef.current.duration) && dubVideoRef.current.duration > 0
@@ -2254,7 +2272,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         const safeDuration = Number(data.totalVideoDurationSec || data.totalDurationSec || 60);
         const newTitle = data.title || topic || 'Дубляж по раскадровке 1:1';
 
-        setTurns(data.turns);
+        const normalizedParsedTurns = ensureUniqueTurnIds(data.turns);
+        setTurns(normalizedParsedTurns);
         setNoSpeechIntervals(data.noSpeechIntervals || []);
         setEstimatedCostUsd(safeCost);
         setTotalVideoDurationSec(safeDuration);
@@ -2265,7 +2284,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
         saveProjectToUserHistory({
           title: newTitle,
           storyboardTextRu,
-          turns: data.turns,
+          turns: normalizedParsedTurns,
           noSpeechIntervals: data.noSpeechIntervals || [],
           totalVideoDurationSec: safeDuration,
           estimatedCostUsd: safeCost,
@@ -2273,8 +2292,12 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
         // Auto-assign speakers based on detected gender
         if (Array.isArray(data.speakers) && data.speakers.length > 0) {
-          const sp1 = data.speakers.find((s: any) => s.speakerId === 'HOST_1') || data.speakers[0];
-          const sp2 = data.speakers.find((s: any) => s.speakerId === 'HOST_2') || data.speakers[1];
+          const sp1 =
+            data.speakers.find((s: any) => s.speakerId === 'HOST_1' || s.id === 'HOST_1') ||
+            data.speakers[0];
+          const sp2 =
+            data.speakers.find((s: any) => s.speakerId === 'HOST_2' || s.id === 'HOST_2') ||
+            data.speakers[1];
 
           if (sp1) {
             setSpeaker1Name(sp1.name);
@@ -2304,7 +2327,17 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
           }
 
           if (data.speakers.length > 2) {
-            setExtraSpeakers(data.speakers.slice(2));
+            setExtraSpeakers(
+              data.speakers.slice(2).map((s: any, idx: number) => ({
+                speakerId: s.speakerId || s.id || `HOST_${idx + 3}`,
+                name: s.name || `Спикер ${idx + 3}`,
+                gender: s.gender === 'female' ? 'female' : 'male',
+                voiceId: s.voiceId || s.recommendedVoiceId || 'Fenrir',
+                baseVoice: s.baseVoice || s.recommendedBaseVoice || 'Fenrir',
+                description: s.description,
+                baseStyle: s.baseStyle,
+              }))
+            );
           } else {
             setExtraSpeakers([]);
           }
@@ -2557,7 +2590,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
               Number(sb.totalVideoDurationSec || sb.totalDurationSec || 0)
             );
 
-            setTurns(turnsList);
+            setTurns(ensureUniqueTurnIds(turnsList));
             setNoSpeechIntervals(
               (sb.noSpeechIntervals || []).map((ns: any) => ({
                 timecode: ns.timecode,
@@ -4094,7 +4127,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
     setTurns([
       ...turns,
       {
-        id: `turn-${Date.now()}`,
+        id: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         speakerId: nextSpeaker,
         speakerName: nextName,
         text: '',
@@ -4149,7 +4182,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
       if (!res.ok) throw new Error('Diarizatsiyada xatolik yuz berdi');
       const data = await res.json();
       if (Array.isArray(data.turns)) {
-        setTurns(data.turns);
+        setTurns(ensureUniqueTurnIds(data.turns));
         setDialogueNotice(
           `✅ Все ${data.turns.length} реплик успешно распределены между спикерами!`
         );
@@ -5404,9 +5437,9 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                       </span>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      {userHistory.map((item) => (
+                      {userHistory.map((item, idx) => (
                         <div
-                          key={item.id}
+                          key={item.id ? `${item.id}-${idx}` : `hist-${idx}`}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-[rgba(22,21,17,0.14)] text-xs shadow-2xs"
                         >
                           <button
@@ -5776,12 +5809,12 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                     onChange={(e) => handleSelectSpeaker1Voice(e.target.value)}
                     className="w-full bg-[#F4F1EA]/50 border border-[rgba(22,21,17,0.14)] rounded-xl px-3 py-1.5 text-xs text-[#161511] focus:outline-none focus:border-[#0E7C86] cursor-pointer"
                   >
-                    {voices.map((v) => {
+                    {voices.map((v, vIdx) => {
                       const isFem =
                         v.gender === 'female' ||
                         ['Kore', 'Aoede', 'Zephyr'].includes(v.baseVoice);
                       return (
-                        <option key={v.id} value={v.id}>
+                        <option key={v.id ? `s1-${v.id}-${vIdx}` : `s1-voice-${vIdx}`} value={v.id}>
                           {isFem ? '♀ ' : '♂ '}
                           {v.name} {v.isReplicatedVoice || v.id.includes('17raj9') ? '★ (Ваш Клон Голоса)' : ''}
                         </option>
@@ -5926,12 +5959,12 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                         if (speaker2GenderFilter === 'male') return isMale;
                         return true;
                       })
-                      .map((v) => {
+                      .map((v, vIdx) => {
                         const isFemale =
                           v.gender === 'female' ||
                           ['Kore', 'Aoede', 'Zephyr'].includes(v.baseVoice);
                         return (
-                          <option key={v.id} value={v.id}>
+                          <option key={v.id ? `s2-${v.id}-${vIdx}` : `s2-voice-${vIdx}`} value={v.id}>
                             {isFemale ? '♀ ' : '♂ '}
                             {v.name} {v.isReplicatedVoice || v.id.includes('17raj9') ? '★ (Ваш Клон Голоса)' : ''}
                           </option>
@@ -5981,7 +6014,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
             {extraSpeakers.length > 0 && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[rgba(22,21,17,0.1)]">
                 {extraSpeakers.map((sp, idx) => (
-                  <div key={sp.speakerId} className="p-3 rounded-xl bg-white border border-[rgba(22,21,17,0.14)] space-y-2 text-xs">
+                  <div key={sp.speakerId ? `${sp.speakerId}-${idx}` : `extra-sp-${idx}`} className="p-3 rounded-xl bg-white border border-[rgba(22,21,17,0.14)] space-y-2 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <div>
                         <span className="font-mono text-[10px] text-[#0E7C86] uppercase block">{sp.speakerId}</span>
@@ -6001,8 +6034,8 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                         }}
                         className="bg-[#F4F1EA] border border-[rgba(22,21,17,0.14)] rounded-lg px-2.5 py-1 text-xs"
                       >
-                        {voices.map((v) => (
-                          <option key={v.id} value={v.id}>
+                        {voices.map((v, vIdx) => (
+                          <option key={v.id ? `ex-${idx}-${v.id}-${vIdx}` : `ex-${idx}-voice-${vIdx}`} value={v.id}>
                             {v.name}
                           </option>
                         ))}
@@ -6326,7 +6359,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                   </div>
                   {voiceLockSpeakerReports
                     .filter((tr) => tr.status === 'failed' || (tr.identityQa && !tr.identityQa.passed))
-                    .map((tr) => {
+                    .map((tr, trIdx) => {
                       const reasonText =
                         tr.error ||
                         (Array.isArray(tr.failureReasons) && tr.failureReasons.length > 0
@@ -6335,7 +6368,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                           ? tr.identityQa.explanationRu
                           : 'требуется проверка трека');
                       return (
-                        <div key={tr.speakerId} className="text-[11px] flex flex-wrap items-center gap-2">
+                        <div key={tr.speakerId ? `vl-err-${tr.speakerId}-${trIdx}` : `vl-err-${trIdx}`} className="text-[11px] flex flex-wrap items-center gap-2">
                           <span className="font-semibold">
                             {tr.speakerName} ({tr.voiceId}):
                           </span>
@@ -6428,7 +6461,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
                 return (
                   <div
-                    key={turn.id}
+                    key={turn.id || `turn-${index}`}
                     className={`p-4 rounded-2xl border transition-all ${
                       isCurrentlyActive
                         ? 'border-[#0E7C86] bg-[rgba(14,124,134,0.06)] shadow-sm'
@@ -7022,7 +7055,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                   </span>
                 </div>
                 <div className="space-y-1.5">
-                  {plannedMacroBlocks.map((blk) => {
+                  {plannedMacroBlocks.map((blk, blkIdx) => {
                     const bnd = blk.boundaryAfter;
                     const boundaryTimeLabel = bnd
                       ? bnd.endOfBlockTimecode === bnd.startOfNextTimecode
@@ -7031,7 +7064,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                       : null;
 
                     return (
-                      <div key={blk.blockIndex} className="space-y-1">
+                      <div key={blk.blockIndex ?? blkIdx} className="space-y-1">
                         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-white border border-[rgba(22,21,17,0.1)] text-xs">
                           <div className="flex flex-wrap items-center gap-2 min-w-0">
                             <span className="font-mono text-[11px] font-bold text-[#0E7C86]">
@@ -7115,14 +7148,14 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                   </span>
                 </div>
                 <div className="space-y-1.5">
-                  {failedSubBlocks.map((fsb) => {
+                  {failedSubBlocks.map((fsb, fsbIdx) => {
                     const matchedSub = plannedSubBlocks.find(
                       (sb) => sb.globalSubBlockIndex === fsb.subBlockIndex
                     );
                     const isBusy = resynthesizingSubBlockIndex === fsb.subBlockIndex;
                     return (
                       <div
-                        key={fsb.subBlockIndex}
+                        key={fsb.subBlockIndex ?? fsbIdx}
                         className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/85 border border-red-200 px-3 py-2"
                       >
                         <div className="min-w-0 space-y-0.5">
@@ -7159,7 +7192,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                   </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {voiceLockSpeakerReports.map((tr) => {
+                  {voiceLockSpeakerReports.map((tr, trIdx) => {
                     const qaOk = tr.status === 'ok' && (!tr.identityQa || tr.identityQa.passed);
                     const totalTurns = tr.turnsCount ?? tr.turnCount ?? 0;
                     const okTurnsCount =
@@ -7175,7 +7208,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                         : undefined);
                     return (
                       <div
-                        key={tr.speakerId}
+                        key={tr.speakerId ? `vl-rep-${tr.speakerId}-${trIdx}` : `vl-rep-${trIdx}`}
                         className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
                           qaOk
                             ? 'bg-emerald-50/70 border-emerald-300 text-emerald-950'
@@ -7431,7 +7464,7 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
                       const isHost1 = turn.speakerId === 'HOST_1';
                       return (
                         <div
-                          key={turn.id}
+                          key={turn.id ? `synth-${turn.id}-${i}` : `synth-${i}`}
                           className={`p-3 rounded-xl text-xs transition-all ${
                             isActive
                               ? 'bg-[rgba(14,124,134,0.12)] border border-[#0E7C86] text-[#161511] font-medium'
@@ -7631,9 +7664,9 @@ export const DialogueStudio: React.FC<DialogueStudioProps> = ({
 
                     {voiceLockSpeakerProgress.length > 0 && (
                       <div className="space-y-2 pt-2 border-t border-[rgba(22,21,17,0.08)]">
-                        {voiceLockSpeakerProgress.map((sp) => (
+                        {voiceLockSpeakerProgress.map((sp, spIdx) => (
                           <div
-                            key={sp.speakerId}
+                            key={sp.speakerId ? `vl-prog-${sp.speakerId}-${spIdx}` : `vl-prog-${spIdx}`}
                             className={`p-2.5 rounded-xl border text-[11px] space-y-1.5 ${
                               sp.stage === 'failed'
                                 ? 'bg-red-50 border-red-200 text-red-900'
