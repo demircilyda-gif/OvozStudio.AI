@@ -68,8 +68,6 @@ export const VOICE_LOCK_DEFAULTS = {
   female: VERONIKA_VOICE_LOCK_F1,
 } as const;
 
-export const DEFAULT_USER_VOICE: VoiceProfile = USER_REPLICATED_VOICE;
-
 export function isStoredPersistentVoiceId(voiceId?: string | null): boolean {
   return /^voice_[a-z0-9_-]+$/i.test(String(voiceId || '').trim());
 }
@@ -82,6 +80,7 @@ export function getKnownIdentityVersionForVoice(voiceId?: string | null): string
   return undefined;
 }
 
+/** The owner's clone is listed for admins only: see getDefaultVoice and App.tsx. */
 export const PREBUILT_VOICE_PROFILES: VoiceProfile[] = [
   USER_REPLICATED_VOICE,
   AZIZ_VOICE_LOCK_M2,
@@ -437,6 +436,12 @@ export const PREBUILT_VOICE_PROFILES: VoiceProfile[] = [
     sampleAudioUrl: '/audio/previews/zephyr-tech.wav',
   },
 ];
+
+export function getDefaultVoice(isAdmin: boolean): VoiceProfile {
+  return isAdmin
+    ? USER_REPLICATED_VOICE
+    : PREBUILT_VOICE_PROFILES.find((v) => v.id === 'ulugbek-history')!;
+}
 
 const CANONICAL_BASE_MAP: Record<string, BaseVoiceModel> = {
   charon: 'Charon',

@@ -274,7 +274,7 @@ ws.onopen = () => {
                     <td className="p-3 font-mono text-xs text-[#0E7C86]">voiceProfile.voiceId</td>
                     <td className="p-3 font-mono text-xs text-[#5D594E]">string</td>
                     <td className="p-3">
-                      Kanonik ovoz ID: <code>sardor</code>, <code>aziza</code>, <code>madina</code>, <code>jasur</code>, <code>otabek</code>, <code>nilufar</code>, <code>ulugbek</code> yoki shaxsiy klon ID (<code>voice_17raj9ewke3g</code>)
+                      Kanonik ovoz ID: <code>sardor</code>, <code>aziza</code>, <code>madina</code>, <code>jasur</code>, <code>otabek</code>, <code>nilufar</code>, <code>ulugbek</code> yoki shaxsiy klon ID (<code>voice_abc123</code>)
                     </td>
                   </tr>
                   <tr>

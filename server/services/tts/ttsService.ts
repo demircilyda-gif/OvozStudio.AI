@@ -1,3 +1,4 @@
+import { isOwnerVoiceAlias, OWNER_VOICE_ID } from "../../privateVoices.ts";
 import crypto from "crypto";
 import fs from "fs";
 import os from "os";
@@ -130,6 +131,13 @@ export function isClonedVoiceIdentifier(voiceId?: string, replicatedVoiceConfig?
     v === "shohrux" ||
     v === "shokhrukh"
   );
+}
+
+/** An unknown clone is an error: it must never be spoken with the owner's voice instead. */
+export function storedVoiceIdFor(voiceId: string): string {
+  if (voiceId.startsWith("voice_")) return voiceId;
+  if (isOwnerVoiceAlias(voiceId)) return OWNER_VOICE_ID;
+  throw new Error("Ushbu klonlangan ovoz topilmadi. Boshqa ovoz tanlang.");
 }
 
 export function resolvePrebuiltVoiceName(voiceId?: string): string {
@@ -774,9 +782,7 @@ async function synthesizeChunkPcm(
         },
       };
     } else {
-      voiceConfig = {
-        voice: params.voiceId.startsWith("voice_") ? params.voiceId : "voice_17raj9ewke3g",
-      };
+      voiceConfig = { voice: storedVoiceIdFor(params.voiceId) };
     }
   }
 
