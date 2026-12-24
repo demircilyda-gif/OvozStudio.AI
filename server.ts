@@ -1,10 +1,10 @@
+import { APP_ROOT, RUNTIME_ENV_KEYS } from "./server/env.ts";
 import express from "express";
 import http from "http";
 import { WebSocketServer, WebSocket } from "ws";
 import dotenv from "dotenv";
 import fs from "fs";
 import path from "path";
-import { fileURLToPath } from "url";
 import Stripe from "stripe";
 import {
   GoogleGenAI,
@@ -31,6 +31,7 @@ import rateLimit from "express-rate-limit";
 import multer from "multer";
 import { localStore } from "./server/localStore.ts";
 import { isEmailAdmin, getAdminEmails } from "./server/authUtils.ts";
+import { createReadinessProbe } from "./server/health.ts";
 import {
   parseAndTranslateVerbatimStoryboard,
   extractVideoJsonStoryboardViaGemini,
@@ -105,15 +106,6 @@ import {
   normalizePronunciationDictionary,
 } from "./src/utils/pronunciationDictionary.ts";
 
-const RUNTIME_ENV_KEYS = {
-  API_KEY: (process.env.API_KEY || "").trim(),
-  GEMINI_API_KEY: (process.env.GEMINI_API_KEY || "").trim(),
-  GOOGLE_API_KEY: (process.env.GOOGLE_API_KEY || "").trim(),
-};
-
-dotenv.config();
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.set("trust proxy", 1);
 const PORT = process.env.PORT || 3000;
@@ -128,15 +120,18 @@ app.use(
 );
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
-// Subtask 2.1: Enforce executable permissions on yt-dlp binary & verify ffmpeg at startup
-const ytDlpPath = path.resolve(__dirname, "bin", "yt-dlp");
-try {
-  if (fs.existsSync(ytDlpPath)) {
-    fs.chmodSync(ytDlpPath, 0o755);
-    console.log("[Media Dubbing] bin/yt-dlp permissions verified (0755 executable)");
+// yt-dlp must be executable. Git keeps the bit, but some deploy pipelines drop it.
+const ytDlpPath = path.resolve(APP_ROOT, "bin", "yt-dlp");
+if (fs.existsSync(ytDlpPath)) {
+  try {
+    fs.accessSync(ytDlpPath, fs.constants.X_OK);
+  } catch {
+    try {
+      fs.chmodSync(ytDlpPath, 0o755);
+    } catch (e: any) {
+      console.warn("[Media Dubbing] bin/yt-dlp is not executable:", e.message);
+    }
   }
-} catch (e: any) {
-  console.warn("[Media Dubbing] Warning checking bin/yt-dlp permissions:", e.message);
 }
 const resolvedFfmpeg = resolveFfmpegPath();
 console.log(
@@ -167,7 +162,7 @@ export function isGeminiKeyErrorMessage(raw: any): boolean {
 
 export function resolveActiveGeminiKey(customKey?: string): string {
   try {
-    const envPath = path.resolve(__dirname, ".env");
+    const envPath = path.resolve(APP_ROOT, ".env");
     if (fs.existsSync(envPath)) {
       // Do NOT override runtime Secrets injected into process.env
       dotenv.config({ path: envPath, override: false });
@@ -1093,7 +1088,7 @@ if (!getApps().length) {
     initializeApp({
       projectId: process.env.FIREBASE_PROJECT_ID || "composite-sun-492009-i5",
     });
-    console.log("Firebase Admin SDK successfully initialized via Application Default Credentials");
+    console.log("Firebase Admin SDK configured (credentials are checked by /api/health/ready)");
   } catch (err) {
     console.warn("Firebase Admin SDK initialization notice:", err);
   }
@@ -1595,6 +1590,8 @@ app.use("/api", (req, res, next) => {
   if (
     (req.method === "GET" && (
       fullPath === "/api/health" ||
+      fullPath === "/api/health/live" ||
+      fullPath === "/api/health/ready" ||
       fullPath === "/api/billing/config" ||
       fullPath === "/api/gemini/status" ||
       fullPath === "/api/agent/supertaxi-greeting.wav" ||
@@ -1664,13 +1661,38 @@ app.use([
   "/api/podcast/enrich-emotions",
 ], geminiConcurrencyLimitMiddleware);
 
-// Health check
-app.get("/api/health", (_req, res) => {
+// Health checks. /live: the process responds. /ready: it can serve users (503 if not).
+const checkReadiness = createReadinessProbe({
+  geminiKey: () => Boolean(resolveActiveGeminiKey()),
+  firestore: async () => {
+    if (!adminDb) return false;
+    await adminDb.collection("system_config").doc("gemini_api").get();
+    return true;
+  },
+  ffmpeg: () => Boolean(resolveFfmpegPath()),
+  storage: async () => {
+    await fs.promises.access("/tmp", fs.constants.W_OK);
+    return true;
+  },
+});
+
+app.get("/api/health/live", (_req, res) => {
+  res.json({ status: "ok" });
+});
+
+app.get("/api/health/ready", async (_req, res) => {
+  const report = await checkReadiness();
+  res.status(report.ready ? 200 : 503).json(report);
+});
+
+app.get("/api/health", async (_req, res) => {
+  const report = await checkReadiness();
   res.json({
-    status: "ok",
+    status: report.ready ? "ok" : "degraded",
+    checks: report.checks,
     model: "gemini-3.8-flash-tts",
     liveSupported: true,
-    hasApiKey: Boolean(resolveActiveGeminiKey()),
+    hasApiKey: report.checks.geminiKey === "ok",
   });
 });
 
@@ -1788,7 +1810,7 @@ app.post("/api/gemini/update-key", requireAuth, requireAdmin, async (req, res) =
 
     // Persist to .env
     try {
-      const envPath = path.resolve(__dirname, ".env");
+      const envPath = path.resolve(APP_ROOT, ".env");
       let envContent = fs.existsSync(envPath) ? fs.readFileSync(envPath, "utf-8") : "";
       if (/^GEMINI_API_KEY=/m.test(envContent)) {
         envContent = envContent.replace(/^GEMINI_API_KEY=.*$/m, `GEMINI_API_KEY="${cleanKey}"`);
@@ -10448,9 +10470,9 @@ if (process.env.NODE_ENV !== "production") {
   });
   app.use(vite.middlewares);
 } else {
-  app.use(express.static(path.resolve(__dirname, "dist")));
+  app.use(express.static(path.resolve(APP_ROOT, "dist")));
   app.get("*", (_req, res) => {
-    res.sendFile(path.resolve(__dirname, "dist", "index.html"));
+    res.sendFile(path.resolve(APP_ROOT, "dist", "index.html"));
   });
 }
 
@@ -11578,13 +11600,16 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
   });
 });
 
+// Cloud Run sends SIGTERM 10 s before it kills the container: let running requests finish.
+const SHUTDOWN_GRACE_MS = 8000;
+let shuttingDown = false;
 const shutdownCleanly = () => {
-  try {
-    server.close(() => {
-      process.exit(0);
-    });
-  } catch {}
-  setTimeout(() => process.exit(0), 150).unref();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS).unref();
+  server.close(() => process.exit(0));
+  server.closeIdleConnections();
+  for (const client of wss.clients) client.close(1001, "Server restarting");
 };
 process.on("SIGTERM", shutdownCleanly);
 process.on("SIGINT", shutdownCleanly);
