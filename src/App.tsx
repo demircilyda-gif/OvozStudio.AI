@@ -889,6 +889,7 @@ export default function App() {
                   {activeTab === 'agent' && (
                     <VoiceAgentTab
                       voices={voices}
+                      userClonedVoiceId={selectedVoiceId}
                       lang={lang}
                     />
                   )}
