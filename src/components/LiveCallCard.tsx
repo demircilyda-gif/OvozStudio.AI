@@ -19,7 +19,7 @@ import {
   Clock,
   CheckCircle2,
 } from 'lucide-react';
-import { AgentPersonaType, RealEstateLeadCard, TaxiOrderCard, TranscriptLine } from '../types/podcast';
+import { AgentPersonaType, LiveCallLanguage, RealEstateLeadCard, TaxiOrderCard, TranscriptLine } from '../types/podcast';
 import { useAuth } from '../context/AuthContext';
 
 interface LiveCallCardProps {
@@ -42,14 +42,18 @@ interface LiveCallCardProps {
   onGoToLead: () => void;
   isAuthenticated: boolean;
   lang: 'uz' | 'ru';
+  activeCallLang?: LiveCallLanguage;
+  onSwitchCallLang?: (nextLang: LiveCallLanguage) => void;
+  isSwitchingLang?: boolean;
+  isSessionReconnecting?: boolean;
+  interactionStatus?: 'IDLE' | 'IN_PROGRESS';
   agentVoiceName?: string;
+  selectedVoiceLabel?: string;
   onSendText?: (text: string) => void;
   micWarning?: string | null;
   apiKeyNotice?: string | null;
   callErrorMessage?: string | null;
   onDismissNotice?: () => void;
-  callMode?: 'live' | 'cloned';
-  onSelectCallMode?: (mode: 'live' | 'cloned') => void;
   lastTurnTimingMs?: number | null;
 }
 
@@ -73,20 +77,25 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
   onGoToLead,
   isAuthenticated,
   lang,
-  agentVoiceName = 'SHOKHRUKH',
+  activeCallLang,
+  onSwitchCallLang,
+  isSwitchingLang = false,
+  isSessionReconnecting = false,
+  interactionStatus = 'IDLE',
+  agentVoiceName = 'SHOHRUX',
+  selectedVoiceLabel,
   onSendText,
   micWarning,
   apiKeyNotice,
   callErrorMessage,
   onDismissNotice,
-  callMode = 'live',
-  onSelectCallMode,
   lastTurnTimingMs,
 }) => {
   const { isAdmin } = useAuth();
   const [activeWordIdx, setActiveWordIdx] = useState(0);
   const [localInput, setLocalInput] = useState('');
   const transcriptScrollRef = useRef<HTMLDivElement>(null);
+  const effectiveLang: LiveCallLanguage = activeCallLang || lang;
 
   // Format mm:ss in mono
   const formatTime = (sec: number) => {
@@ -231,19 +240,23 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
           <div className="min-w-0">
             <h3 className="font-serif text-base sm:text-lg font-normal text-[#161511] truncate leading-tight">
               {isSuperTaxi
-                ? `${agentVoiceName || 'MADINA'} — SuperTaksi IVR Dispetcheri (15–20s)`
+                ? `${agentVoiceName || 'MADINA'} — ${
+                    effectiveLang === 'ru'
+                      ? 'Диспетчер SuperTaksi'
+                      : 'SuperTaksi dispetcheri'
+                  }`
                 : `${agentVoiceName || 'SHOHRUX'} — ${
-                    lang === 'ru'
+                    effectiveLang === 'ru'
                       ? 'Менеджер агентства недвижимости Ташкента'
-                      : 'Toshkent ko\'chmas mulk agentligi menejeri'
+                      : "Toshkent ko'chmas mulk agentligi menejeri"
                   }`}
             </h3>
             <p
-              className="font-mono text-[11px] text-[#0A5A62] font-semibold tracking-wider mt-0.5 flex items-center gap-1.5"
+              className="font-mono text-[11px] text-[#0A5A62] font-semibold tracking-wider mt-0.5 flex items-center gap-1.5 truncate"
               style={{ fontFamily: '"IBM Plex Mono", monospace' }}
             >
               <span
-                className={`w-1.5 h-1.5 rounded-full ${
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                   isLive
                     ? 'bg-[#C4552D] pulse-teal-dot'
                     : isDone
@@ -251,43 +264,72 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                     : 'bg-[#0E7C86]'
                 }`}
               />
-              <span>
-                {isSuperTaxi
-                  ? "0 TOKEN WAV SALOM · JONLI EFIR · O'ZBEKCHA"
-                  : callMode === 'cloned'
-                  ? "SHAXSIY OVOZ (SHOHRUX) · OQIMLI AUDIO · SAVE_LEAD CRM"
-                  : "0 TOKEN WAV SALOM · JONLI EFIR (LIVE) · SAVE_LEAD CRM"}
+              <span className="truncate">
+                {selectedVoiceLabel ? `${selectedVoiceLabel} · ` : ''}
+                {effectiveLang === 'ru' ? 'РУССКИЙ' : "O'ZBEKCHA"}
+                {isSuperTaxi ? ' · DISPATCH' : ' · CRM'}
               </span>
             </p>
           </div>
         </div>
 
-        {/* Mono Timer on the right */}
-        <div className="text-right shrink-0">
-          <div
-            className={`font-mono text-base sm:text-lg font-bold tabular-nums tracking-tight ${
-              isLive
-                ? isSuperTaxi && callDuration > 20
-                  ? 'text-[#C4552D]'
-                  : 'text-[#0E7C86]'
+        {/* Right: UZ/RU Live Switcher + Mono Timer */}
+        <div className="flex items-center gap-3 shrink-0">
+          {onSwitchCallLang && !isDone && (
+            <div
+              className="inline-flex items-center bg-[#F4F1EA] p-0.5 rounded-full border border-[rgba(22,21,17,0.14)]"
+              role="group"
+              aria-label={effectiveLang === 'ru' ? 'Язык разговора' : 'Suhbat tili'}
+            >
+              {(['uz', 'ru'] as const).map((code) => {
+                const active = effectiveLang === code;
+                return (
+                  <button
+                    key={code}
+                    type="button"
+                    disabled={isSwitchingLang}
+                    onClick={() => onSwitchCallLang(code)}
+                    className={`px-2.5 py-1 rounded-full font-mono text-[11px] font-bold uppercase transition-all cursor-pointer disabled:opacity-60 ${
+                      active
+                        ? 'bg-[#161511] text-[#F4F1EA]'
+                        : 'text-[#5D594E] hover:text-[#161511]'
+                    }`}
+                  >
+                    {code}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="text-right">
+            <div
+              className={`font-mono text-base sm:text-lg font-bold tabular-nums tracking-tight ${
+                isLive
+                  ? isSuperTaxi && callDuration > 20
+                    ? 'text-[#C4552D]'
+                    : 'text-[#0E7C86]'
+                  : isDone
+                  ? 'text-[#161511]'
+                  : 'text-[#7D7A70]'
+              }`}
+              style={{ fontFamily: '"IBM Plex Mono", monospace' }}
+            >
+              {isIdle ? '00:00' : formatTime(callDuration)}
+              {isSuperTaxi && <span className="text-xs text-[#7D7A70] font-normal"> / 00:20</span>}
+            </div>
+            <span className="font-mono text-[10px] uppercase tracking-wider text-[#7D7A70] block">
+              {isSwitchingLang
+                ? effectiveLang === 'ru' ? 'Смена языка...' : 'Til almashmoqda...'
+                : isSessionReconnecting
+                ? effectiveLang === 'ru' ? 'Переподключение...' : 'Qayta ulanmoqda...'
+                : isLive
+                ? effectiveLang === 'ru' ? 'В эфире' : 'Jonli efir'
                 : isDone
-                ? 'text-[#161511]'
-                : 'text-[#7D7A70]'
-            }`}
-            style={{ fontFamily: '"IBM Plex Mono", monospace' }}
-          >
-            {isIdle ? '00:00' : formatTime(callDuration)}
-            {isSuperTaxi && <span className="text-xs text-[#7D7A70] font-normal"> / 00:20</span>}
+                ? effectiveLang === 'ru' ? 'Завершён' : 'Yakunlangan'
+                : effectiveLang === 'ru' ? 'Ожидание' : 'Kutish'}
+            </span>
           </div>
-          <span className="font-mono text-[10px] uppercase tracking-wider text-[#7D7A70] block">
-            {isLive
-              ? isSuperTaxi
-                ? 'SLA: 15-20s norma'
-                : lang === 'uz' ? 'Jonli efir' : 'В эфире'
-              : isDone
-              ? lang === 'uz' ? 'Yakunlangan' : 'Завершен'
-              : lang === 'uz' ? 'Kutish' : 'Ожидание'}
-          </span>
         </div>
       </div>
 
@@ -354,79 +396,63 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-mono font-bold text-[#161511] flex items-center gap-1.5">
                   <Navigation className="w-3.5 h-3.5 text-[#C98A12]" />
-                  <span>SUPERTAKSI IVR PROTOKOLI (FAQAT O'ZBEK TILIDA · 15–20 SONIYA):</span>
-                </span>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-600/15 text-emerald-800 text-[10px] font-mono font-bold">
-                  ~$0.0015 / qo'ng'iroq (~20 so'm)
+                  <span>
+                    {effectiveLang === 'ru'
+                      ? 'ПРОТОКОЛ SUPERTAKSI (UZ / RU · ОФОРМЛЕНИЕ ЗАКАЗА):'
+                      : "SUPERTAKSI PROTOKOLI (UZ / RU · TEZKOR BUYURTMA):"}
+                  </span>
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] font-mono">
                 <div className="p-2.5 rounded-xl bg-white border border-[rgba(22,21,17,0.08)]">
-                  <span className="text-[#C98A12] font-bold block">1. 0–3s (0 Token WAV)</span>
-                  <span className="text-[#161511]">«Assalomu alaykum, SuperTaksi! Eshitaman sizni.»</span>
+                  <span className="text-[#C98A12] font-bold block">
+                    {effectiveLang === 'ru' ? '1. Приветствие' : '1. Salomlashuv'}
+                  </span>
+                  <span className="text-[#161511]">
+                    {effectiveLang === 'ru'
+                      ? '«Здравствуйте, SuperTaksi! Слушаю вас.»'
+                      : '«Assalomu alaykum, SuperTaksi! Eshitaman sizni.»'}
+                  </span>
                 </div>
                 <div className="p-2.5 rounded-xl bg-white border border-[rgba(22,21,17,0.08)]">
-                  <span className="text-[#0E7C86] font-bold block">2. 3–10s (Mijoz manzili)</span>
-                  <span className="text-[#161511]">Mijoz manzil/mo'ljalni aytadi (masalan: «Skverga»)</span>
+                  <span className="text-[#0E7C86] font-bold block">
+                    {effectiveLang === 'ru' ? '2. Адрес клиента' : '2. Mijoz manzili'}
+                  </span>
+                  <span className="text-[#161511]">
+                    {effectiveLang === 'ru'
+                      ? 'Клиент называет адрес или ориентир Ташкента'
+                      : "Mijoz manzil yoki mo'ljalni aytadi"}
+                  </span>
                 </div>
                 <div className="p-2.5 rounded-xl bg-white border border-[rgba(22,21,17,0.08)]">
-                  <span className="text-emerald-700 font-bold block">3. 10–18s (Avto-uzish)</span>
-                  <span className="text-[#161511]">«Yaxshi, [manzil] ga buyurtma qabul qilindi, hozir haydovchimiz sizga qo'ng'iroq qiladi. Xayr, salomat bo'ling!»</span>
+                  <span className="text-emerald-700 font-bold block">
+                    {effectiveLang === 'ru' ? '3. Заказ водителю' : '3. Haydovchiga uzatish'}
+                  </span>
+                  <span className="text-[#161511]">
+                    {effectiveLang === 'ru'
+                      ? 'Фиксация заказа через dispatch_taxi_order и завершение'
+                      : 'dispatch_taxi_order orqali buyurtma va avtomatik yakun'}
+                  </span>
                 </div>
               </div>
             </div>
           ) : (
-            <div className="space-y-3">
-              {/* Direct 2-Mode Switcher right on the Call Card */}
-              {onSelectCallMode && (
-                <div className="p-3 rounded-2xl bg-[#F4F1EA]/90 border border-[rgba(22,21,17,0.12)] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                  <span className="text-xs font-mono font-bold text-[#161511] px-1">
-                    {lang === 'uz' ? "Qo'ng'iroq rejimini tanlang:" : 'Выберите режим звонка:'}
-                  </span>
-                  <div className="grid grid-cols-2 gap-1.5 bg-white p-1 rounded-full border border-[rgba(22,21,17,0.12)]">
-                    <button
-                      type="button"
-                      onClick={() => onSelectCallMode('live')}
-                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                        callMode === 'live'
-                          ? 'bg-[#0E7C86] text-white shadow-xs'
-                          : 'text-[#5D594E] hover:text-[#161511]'
-                      }`}
-                    >
-                      <span>⚡ {lang === 'uz' ? 'Jonli Efir (Live)' : 'Живой Эфир (Live)'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onSelectCallMode('cloned')}
-                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                        callMode === 'cloned'
-                          ? 'bg-[#161511] text-[#F4F1EA] shadow-xs'
-                          : 'text-[#5D594E] hover:text-[#161511]'
-                      }`}
-                    >
-                      <span>🎙️ {lang === 'uz' ? 'Shaxsiy Ovoz (Shohrux)' : 'Личный Голос (Шохрух)'}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div className="p-4 rounded-2xl bg-[#F4F1EA]/65 border border-[rgba(22,21,17,0.08)] flex items-start gap-3">
-                <div className="p-2 rounded-xl bg-[#0E7C86]/10 text-[#0E7C86] shrink-0 mt-0.5">
-                  <Sparkles className="w-4 h-4" />
-                </div>
-                <div className="space-y-1">
-                  <h4 className="text-xs font-semibold text-[#161511]">
-                    {lang === 'uz' ? "Qo'ng'iroq mavzusi va maqsadi:" : 'Тема и контекст звонка:'}
-                  </h4>
-                  <p className="text-xs text-[#5D594E] leading-relaxed">
-                    "{callTopic}"
-                  </p>
-                </div>
+            <div className="p-4 rounded-2xl bg-[#F4F1EA]/65 border border-[rgba(22,21,17,0.08)] flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-[#0E7C86]/10 text-[#0E7C86] shrink-0 mt-0.5">
+                <Sparkles className="w-4 h-4" />
+              </div>
+              <div className="space-y-1">
+                <h4 className="text-xs font-semibold text-[#161511]">
+                  {effectiveLang === 'ru' ? 'Тема и контекст звонка:' : "Qo'ng'iroq mavzusi va maqsadi:"}
+                </h4>
+                <p className="text-xs text-[#5D594E] leading-relaxed">
+                  "{callTopic}"
+                </p>
               </div>
             </div>
           )}
 
-          {/* Action Button: Start Call */}
+          {/* Unified Action Button: Start Call */}
           <button
             type="button"
             onClick={onStartCall}
@@ -435,12 +461,12 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
             <PhoneCall className="w-5 h-5 fill-current text-[#5CC8CF]" />
             <span>
               {isSuperTaxi
-                ? (lang === 'uz'
-                    ? "🚕 SuperTaksi IVR Qo'ng'iroqni Boshlash (15–20s Jonli)"
-                    : '🚕 Позвонить Оператору SuperTaksi IVR (15–20с Живой)')
-                : callMode === 'cloned'
-                ? (lang === 'uz' ? "📞 Qo'ng'iroqni Boshlash (Shaxsiy Ovoz)" : '📞 Начать Звонок (Личный Голос)')
-                : (lang === 'uz' ? "📞 Qo'ng'iroqni Boshlash (Jonli Live)" : '📞 Начать Звонок (Живой Live)')}
+                ? effectiveLang === 'ru'
+                  ? 'Позвонить диспетчеру SuperTaksi'
+                  : "SuperTaksi dispetcheriga qo'ng'iroq qilish"
+                : effectiveLang === 'ru'
+                ? 'Начать голосовой звонок'
+                : "Ovozli qo'ng'iroqni boshlash"}
             </span>
           </button>
         </div>
@@ -565,27 +591,38 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                 </div>
               </div>
 
-              {/* Quick Uzbek Address Chips for testing during Live Call */}
+              {/* Quick Address Chips for testing during Live Call (UZ & RU) */}
               {onSendText && (
                 <div className="space-y-1.5">
                   <span className="text-[11px] font-mono text-[#5D594E] block">
-                    🚕 Mikrofonga manzilni ayting yoki tezkor sinash uchun bosing:
+                    {effectiveLang === 'ru'
+                      ? 'Назовите адрес в микрофон или проверьте быстрой фразой:'
+                      : "Mikrofonga manzilni ayting yoki tezkor sinash uchun bosing:"}
                   </span>
                   <div className="flex flex-wrap gap-1.5">
-                    {[
-                      'Assalomu alaykum, Skverga mashina yuboring',
-                      'Chilonzor 9-kvartal, Parus oldiga bitta taksi',
-                      'Yunusobod Mega Planet oldiga mashina kerak',
-                      'Xalqaro Aeroportga taksi yuboring',
-                      'Alo, eshitilyaptimi?',
-                    ].map((phrase) => (
+                    {(effectiveLang === 'ru'
+                      ? [
+                          'Здравствуйте, подайте машину на Сквер',
+                          'Чиланзар 9-й квартал, к Парусу нужна машина',
+                          'На Юнусабад к Мега Планет подайте такси',
+                          'В Международный аэропорт нужна машина',
+                          'Алло, меня слышно?',
+                        ]
+                      : [
+                          'Assalomu alaykum, Skverga mashina yuboring',
+                          'Chilonzor 9-kvartal, Parus oldiga bitta taksi',
+                          'Yunusobod Mega Planet oldiga mashina kerak',
+                          'Xalqaro Aeroportga taksi yuboring',
+                          'Alo, eshitilyaptimi?',
+                        ]
+                    ).map((phrase) => (
                       <button
                         key={phrase}
                         type="button"
                         onClick={() => onSendText(phrase)}
                         className="px-2.5 py-1 rounded-full bg-[#F4F1EA] hover:bg-[#ECE7DB] border border-[rgba(22,21,17,0.14)] text-[11px] font-mono text-[#161511] cursor-pointer transition-all active:scale-95"
                       >
-                        🗣️ "{phrase}"
+                        "{phrase}"
                       </button>
                     ))}
                   </div>
@@ -601,7 +638,9 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                 <div className="flex items-center justify-between text-xs font-mono">
                   <span className="font-bold flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5 text-[#0E7C86]" />
-                    <span>HAYDOVCHI BUYURTMA KARTASI:</span>
+                    <span>
+                      {effectiveLang === 'ru' ? 'КАРТОЧКА ЗАКАЗА ВОДИТЕЛЮ:' : 'HAYDOVCHI BUYURTMA KARTASI:'}
+                    </span>
                   </span>
                   <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                     taxiOrderCard?.status === 'driver_assigned'
@@ -609,23 +648,23 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                       : 'bg-amber-500/20 text-[#8F5F08]'
                   }`}>
                     {taxiOrderCard?.status === 'driver_assigned'
-                      ? '✓ HAYDOVCHIGA YUBORILDI'
-                      : 'MANZIL KUTILMOQDA...'}
+                      ? effectiveLang === 'ru' ? '✓ ПЕРЕДАНО ВОДИТЕЛЮ' : '✓ HAYDOVCHIGA YUBORILDI'
+                      : effectiveLang === 'ru' ? 'ОЖИДАНИЕ АДРЕСА...' : 'MANZIL KUTILMOQDA...'}
                   </span>
                 </div>
                 {taxiOrderCard?.pickupLocation && (
-                  <div className="mt-2 pt-2 border-t border-black/10 grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs font-mono">
+                  <div className="mt-2 pt-2 border-t border-black/10 grid grid-cols-2 gap-2 text-xs font-mono">
                     <div>
-                      <span className="text-[10px] text-[#5D594E] block">MANZIL / MO'LJAL:</span>
+                      <span className="text-[10px] text-[#5D594E] block">
+                        {effectiveLang === 'ru' ? 'АДРЕС / ОРИЕНТИР:' : "MANZIL / MO'LJAL:"}
+                      </span>
                       <span className="font-bold text-[#161511]">{taxiOrderCard.pickupLocation}</span>
                     </div>
                     <div>
-                      <span className="text-[10px] text-[#5D594E] block">BUYURTMA ID:</span>
+                      <span className="text-[10px] text-[#5D594E] block">
+                        {effectiveLang === 'ru' ? 'НОМЕР ЗАКАЗА:' : 'BUYURTMA ID:'}
+                      </span>
                       <span className="font-bold text-[#0E7C86]">{taxiOrderCard.orderId}</span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] text-[#5D594E] block">API TANNARX:</span>
-                      <span className="font-bold text-[#161511]">~$0.0015 (~20 UZS)</span>
                     </div>
                   </div>
                 )}
@@ -639,12 +678,12 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
               {onSendText && (
                 <div className="space-y-1.5">
                   <span className="text-[11px] font-mono text-[#5D594E] block">
-                    {lang === 'ru'
-                      ? '🏢 Скажите в микрофон или нажмите быструю фразу клиента:'
-                      : '🏢 Mikrofonga ayting yoki tezkor sinash uchun bosing:'}
+                    {effectiveLang === 'ru'
+                      ? 'Скажите в микрофон или нажмите быструю фразу клиента:'
+                      : 'Mikrofonga ayting yoki tezkor sinash uchun bosing:'}
                   </span>
                   <div className="flex flex-wrap gap-1.5">
-                    {(lang === 'ru'
+                    {(effectiveLang === 'ru'
                       ? [
                           'Мне нужна двухкомнатная квартира на Чиланзаре',
                           'Вторичка, наличными, до семидесяти тысяч',
@@ -664,7 +703,7 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                         onClick={() => onSendText(phrase)}
                         className="px-2.5 py-1 rounded-full bg-[#F4F1EA] hover:bg-[#ECE7DB] border border-[rgba(22,21,17,0.14)] text-[11px] font-mono text-[#161511] cursor-pointer transition-all active:scale-95"
                       >
-                        🗣️ "{phrase}"
+                        "{phrase}"
                       </button>
                     ))}
                   </div>
@@ -672,21 +711,25 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
               )}
 
               <div className="p-3.5 rounded-xl bg-[#F4F1EA]/70 border border-[rgba(22,21,17,0.12)] text-xs font-mono space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="font-bold text-[#161511] flex items-center gap-1.5">
                     <Building2 className="w-3.5 h-3.5 text-[#0E7C86]" />
                     <span>
-                      {lang === 'ru'
+                      {effectiveLang === 'ru'
                         ? 'КВАЛИФИКАЦИЯ ЛИДА (SAVE_LEAD):'
                         : 'MIJOZ KVALIFIKATSIYASI (SAVE_LEAD):'}
                     </span>
                   </span>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#0E7C86]/15 text-[#0A5A62]">
-                    {reLeadCard.clientName
+                  <span className="text-[10px] font-bold text-[#0A5A62]">
+                    {interactionStatus === 'IN_PROGRESS'
+                      ? effectiveLang === 'ru'
+                        ? 'Обновляет CRM-карточку...'
+                        : 'Lead-karta yangilanmoqda...'
+                      : reLeadCard.clientName
                       ? `✓ ${reLeadCard.clientName.toUpperCase()}`
-                      : lang === 'ru'
-                      ? 'В ПРОЦЕССЕ...'
-                      : 'ANIQLANMOQDA...'}
+                      : effectiveLang === 'ru'
+                      ? 'В ПРОЦЕССЕ'
+                      : 'ANIQLANMOQDA'}
                   </span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 border-t border-black/10">
@@ -818,7 +861,9 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <span className="text-xs font-mono text-[#5D594E]">
-                  ✓ 0-Token WAV salomlashuv + Gemini 3.8 Live API + Avto-uzish
+                  {effectiveLang === 'ru'
+                    ? '✓ Заказ зафиксирован (dispatch_taxi_order) и завершён'
+                    : '✓ Buyurtma tasdiqlandi (dispatch_taxi_order) va yakunlandi'}
                 </span>
                 <button
                   type="button"
@@ -826,7 +871,9 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                   className="px-5 py-2.5 rounded-full bg-[#161511] hover:bg-[#0A5A62] text-[#F4F1EA] text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Yangi Taksi Qo'ng'irog'i</span>
+                  <span>
+                    {effectiveLang === 'ru' ? 'Новый звонок в такси' : "Yangi taksi qo'ng'irog'i"}
+                  </span>
                 </button>
               </div>
             </>

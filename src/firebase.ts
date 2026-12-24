@@ -11,6 +11,7 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
   doc,
   getDoc,
   setDoc,
@@ -30,7 +31,24 @@ import { authFetch } from './utils/authFetch';
 // Initialize Firebase
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId as string);
+
+// Force HTTP long-polling so proxied/iframe/corporate networks never stall on WebChannel for 10s
+function initFirestoreInstance() {
+  const databaseId = firebaseConfig.firestoreDatabaseId as string;
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 20 },
+      },
+      databaseId
+    );
+  } catch {
+    return getFirestore(app, databaseId);
+  }
+}
+export const db = initFirestoreInstance();
 export const googleProvider = new GoogleAuthProvider();
 
 // System Owner & Admin Email list from environment or default
@@ -115,21 +133,23 @@ export async function getOrCreateUserProfile(user: User): Promise<AppUserProfile
           updatedAt: syncData.profile.updatedAt || new Date().toISOString(),
         };
 
-        // Update non-protected profile metadata in Firestore if document already exists or create initial doc cleanly
-        try {
-          const snap = await getDoc(userRef);
-          if (!snap.exists()) {
-            await setDoc(userRef, serverProfile, { merge: true });
-          } else {
-            await updateDoc(userRef, {
-              displayName: serverProfile.displayName,
-              photoURL: serverProfile.photoURL || '',
-              updatedAt: new Date().toISOString(),
-            });
+        // Sync non-protected profile metadata in Firestore in the background so login never stalls on network latency
+        void (async () => {
+          try {
+            const snap = await getDoc(userRef);
+            if (!snap.exists()) {
+              await setDoc(userRef, serverProfile, { merge: true });
+            } else {
+              await updateDoc(userRef, {
+                displayName: serverProfile.displayName,
+                photoURL: serverProfile.photoURL || '',
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          } catch {
+            // Firestore rules protect creditsRemaining/role/tier from client mutation; server Admin SDK handles ledger writes
           }
-        } catch {
-          // Firestore rules protect creditsRemaining/role/tier from client mutation; server Admin SDK handles ledger writes
-        }
+        })();
 
         return serverProfile;
       }

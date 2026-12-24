@@ -273,6 +273,18 @@ export interface AgentCallSession {
   durationSeconds: number;
 }
 
+export type LiveCallLanguage = 'uz' | 'ru';
+
+export interface LiveCatalogVoice {
+  id: string;
+  displayName: string;
+  description?: string;
+  gender?: string;
+  languageCode?: string;
+  accent?: string;
+  pitch?: string;
+}
+
 // ----------------------------------------------------
 // 4. Exclusive Hub & Cover Art Types
 // ----------------------------------------------------

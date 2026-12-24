@@ -6,7 +6,16 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import Stripe from "stripe";
-import { GoogleGenAI, Modality, Type, ThinkingLevel, EndSensitivity, StartSensitivity } from "@google/genai";
+import {
+  GoogleGenAI,
+  Modality,
+  Type,
+  ThinkingLevel,
+  EndSensitivity,
+  StartSensitivity,
+  Behavior,
+  InteractionStatus,
+} from "@google/genai";
 import { YoutubeTranscript } from "youtube-transcript";
 import { extractMediaAudio } from "./server/services/mediaExtractor.ts";
 import { runMediaDubbingPipeline, getPipelineLogs } from "./server/services/mediaPipeline.ts";
@@ -1887,6 +1896,258 @@ app.get("/api/voices", async (_req, res) => {
       prebuiltVoices: [],
       defaultVoiceId: "voice_17raj9ewke3g",
       totalCount: 1,
+    });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// Live Operator Config, Private Voice Ownership Guard, and 2,000+ Voice Catalog
+// -----------------------------------------------------------------------------
+const OWNER_PRIVATE_VOICE_ID = "voice_17raj9ewke3g";
+
+function getLiveCallModel(): string {
+  return (process.env.LIVE_CALL_MODEL || "gemini-live-1").trim() || "gemini-live-1";
+}
+
+function isLiveReplicatedVoiceAllowed(): boolean {
+  return String(process.env.LIVE_ALLOW_REPLICATED_VOICE || "false").trim().toLowerCase() === "true";
+}
+
+function getLiveVadSilenceMs(): number {
+  const parsed = Number(process.env.LIVE_VAD_SILENCE_MS || 500);
+  if (!Number.isFinite(parsed) || parsed < 500) return 500;
+  return Math.min(2000, Math.round(parsed));
+}
+
+function getLiveLangSwitchMode(): "reconnect" | "context_update" {
+  return String(process.env.LIVE_LANG_SWITCH_MODE || "reconnect").trim().toLowerCase() === "context_update"
+    ? "context_update"
+    : "reconnect";
+}
+
+const TASHKENT_CUSTOM_VOCABULARY: string[] = [
+  "SuperTaksi",
+  "Toshkent",
+  "Ташкент",
+  "Chilonzor",
+  "Чиланзар",
+  "Mirobod",
+  "Мирабад",
+  "Yunusobod",
+  "Юнусабад",
+  "Yakkasaroy",
+  "Яккасарай",
+  "Mirzo Ulug'bek",
+  "Мирзо-Улугбек",
+  "Shayxontohur",
+  "Шайхантахур",
+  "Yashnobod",
+  "Яшнабад",
+  "Sergeli",
+  "Сергели",
+  "Yangihayot",
+  "Янгихаёт",
+  "Olmazor",
+  "Алмазар",
+  "Uchtepa",
+  "Учтепа",
+  "Bektemir",
+  "Бектемир",
+  "Skver",
+  "Сквер",
+  "Amir Temur xiyoboni",
+  "Buyuk Ipak Yo'li",
+  "Maksim Gorkiy",
+  "Drujba",
+  "Xalqlar Do'stligi",
+  "Parus",
+  "Qatortol",
+  "Novza",
+  "Mega Planet",
+  "Shahriston",
+  "Bodomzor",
+  "Universam",
+  "Chorsu",
+  "Чорсу",
+  "Qo'yliq",
+  "Куйлюк",
+  "Oloy bozori",
+  "Алайский базар",
+  "TashMI",
+  "ТашМИ",
+  "Magic City",
+  "Tashkent City",
+  "Samarqand Darvoza",
+  "Compass",
+  "Next",
+  "Oybek",
+  "Rustaveli",
+  "Parkent",
+  "novostroyka",
+  "vtorichka",
+  "kadastr",
+  "ipoteka",
+  "rassrochka",
+];
+
+function isCustomVoiceIdentifier(voiceId: string): boolean {
+  const clean = (voiceId || "").trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    clean === OWNER_PRIVATE_VOICE_ID ||
+    clean === "user-replicated" ||
+    clean.startsWith("voice_") ||
+    clean.startsWith("voicekey_")
+  );
+}
+
+async function assertPrivateVoiceAccess(
+  requestedVoiceId: string,
+  uid?: string,
+  userEmail?: string
+): Promise<{ allowed: boolean; isCustomVoice: boolean; reason?: string }> {
+  const cleanId = (requestedVoiceId || "").trim();
+  if (!isCustomVoiceIdentifier(cleanId)) {
+    return { allowed: true, isCustomVoice: false };
+  }
+
+  // Admin / owner always has access to owner-level voices
+  if (isEmailAdmin(userEmail)) {
+    return { allowed: true, isCustomVoice: true };
+  }
+
+  // Primary owner cloned voice is strictly restricted to owner/admin
+  if (cleanId.toLowerCase() === OWNER_PRIVATE_VOICE_ID || cleanId.toLowerCase() === "user-replicated") {
+    return { allowed: false, isCustomVoice: true, reason: "owner_voice_restricted" };
+  }
+
+  // Verify user ownership in Firestore for any other custom voice_... ID
+  if (uid && adminDb) {
+    try {
+      const userVoiceDoc = await adminDb
+        .collection("users")
+        .doc(uid)
+        .collection("voices")
+        .doc(cleanId)
+        .get();
+      if (userVoiceDoc.exists) {
+        return { allowed: true, isCustomVoice: true };
+      }
+      const globalVoiceDoc = await adminDb.collection("voices").doc(cleanId).get();
+      if (globalVoiceDoc.exists) {
+        const vData = globalVoiceDoc.data() || {};
+        if (vData.ownerUid === uid || vData.userId === uid) {
+          return { allowed: true, isCustomVoice: true };
+        }
+      }
+    } catch (ownerErr) {
+      console.warn("Private voice ownership verification warning:", ownerErr);
+    }
+  }
+
+  return { allowed: false, isCustomVoice: true, reason: "voice_not_owned" };
+}
+
+interface LiveVoiceCatalogCacheEntry {
+  expiresAt: number;
+  payload: {
+    voices: Array<{
+      id: string;
+      displayName: string;
+      description?: string;
+      gender?: string;
+      languageCode?: string;
+      accent?: string;
+      pitch?: string;
+    }>;
+    nextPageToken?: string;
+  };
+}
+
+const liveVoiceCatalogCache = new Map<string, LiveVoiceCatalogCacheEntry>();
+const LIVE_VOICE_CATALOG_CACHE_TTL_MS = 10 * 60 * 1000;
+
+app.get("/api/live-voices", async (req, res) => {
+  try {
+    const userEmail = ((req as any).userEmail || "").trim().toLowerCase();
+    const rawSearch = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 80) : "";
+    const rawGender = typeof req.query.gender === "string" ? req.query.gender.trim().toLowerCase() : "";
+    const rawLang = typeof req.query.language_code === "string" ? req.query.language_code.trim().slice(0, 20) : "";
+    const rawPageToken = typeof req.query.page_token === "string" ? req.query.page_token.trim().slice(0, 256) : "";
+    const rawPageSize = Number(req.query.page_size || 48);
+    const pageSize = Number.isFinite(rawPageSize) ? Math.max(1, Math.min(100, Math.round(rawPageSize))) : 48;
+
+    const genderFilter = rawGender === "male" || rawGender === "female" ? rawGender : "";
+    const langFilter = /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,4})?$/.test(rawLang) ? rawLang : "";
+
+    const cacheKey = JSON.stringify({
+      search: rawSearch.toLowerCase(),
+      gender: genderFilter,
+      lang: langFilter.toLowerCase(),
+      pageSize,
+      pageToken: rawPageToken,
+    });
+
+    const cached = liveVoiceCatalogCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json({
+        ...cached.payload,
+        tier3LiveClonedEnabled: isLiveReplicatedVoiceAllowed(),
+        canUseOwnerVoice: isEmailAdmin(userEmail),
+        cached: true,
+      });
+    }
+
+    const client = getGeminiClient();
+    const listParams: Record<string, any> = {
+      type: ["prebuilt"],
+      page_size: pageSize,
+    };
+    if (rawPageToken) listParams.page_token = rawPageToken;
+    if (langFilter) listParams.language_code = [langFilter];
+    if (genderFilter) listParams.gender = [genderFilter];
+    if (rawSearch) listParams.search = rawSearch;
+
+    const listResponse: any = await (client as any).voices.list(listParams);
+    const normalizedVoices = (listResponse?.voices || []).map((v: any) => ({
+      id: String(v.id || ""),
+      displayName: String(v.display_name || v.id || ""),
+      description: typeof v.description === "string" ? v.description : undefined,
+      gender: typeof v.gender === "string" ? v.gender : undefined,
+      languageCode: typeof v.language_code === "string" ? v.language_code : undefined,
+      accent: typeof v.accent === "string" ? v.accent : undefined,
+      pitch: typeof v.pitch === "string" ? v.pitch : undefined,
+    })).filter((v: any) => v.id);
+
+    const payload = {
+      voices: normalizedVoices,
+      nextPageToken: typeof listResponse?.next_page_token === "string" ? listResponse.next_page_token : undefined,
+    };
+
+    if (liveVoiceCatalogCache.size >= 80) {
+      const oldestKey = liveVoiceCatalogCache.keys().next().value;
+      if (oldestKey) liveVoiceCatalogCache.delete(oldestKey);
+    }
+    liveVoiceCatalogCache.set(cacheKey, {
+      expiresAt: Date.now() + LIVE_VOICE_CATALOG_CACHE_TTL_MS,
+      payload,
+    });
+
+    return res.json({
+      ...payload,
+      tier3LiveClonedEnabled: isLiveReplicatedVoiceAllowed(),
+      canUseOwnerVoice: isEmailAdmin(userEmail),
+      cached: false,
+    });
+  } catch (error: any) {
+    console.warn("Error listing live catalog voices:", error?.message || error);
+    const userEmail = ((req as any).userEmail || "").trim().toLowerCase();
+    return res.status(200).json({
+      voices: [],
+      nextPageToken: undefined,
+      tier3LiveClonedEnabled: isLiveReplicatedVoiceAllowed(),
+      canUseOwnerVoice: isEmailAdmin(userEmail),
+      catalogUnavailable: true,
     });
   }
 });
@@ -8057,7 +8318,8 @@ function isFemaleVoiceName(voiceName?: string): boolean {
 function buildRealtorSystemPrompt(
   language: string,
   isFemale: boolean,
-  skipOpeningAck = false
+  skipOpeningAck = false,
+  greetingAlreadyPlayed = true
 ): string {
   const isRu = language === "ru";
   if (isRu) {
@@ -8068,29 +8330,34 @@ function buildRealtorSystemPrompt(
     const ackRuleRu = skipOpeningAck
       ? "- Короткое подтверждение («Хорошо», «Понял») уже прозвучало в начале реплики, поэтому НЕ начинай ответ со слов «Понял», «Хорошо», «Так» — сразу переходи к сути или следующему вопросу."
       : "- Чередуй короткие естественные связки в начале («Хорошо, Чиланзар.», «Да, до семидесяти тысяч.», «Записал.») или сразу задавай вопрос без вводного слова. Не повторяй одно и то же слово «Понял» в каждом ответе.";
-    return `Ты ${agentNameRu} — живой менеджер агентства недвижимости в Ташкенте. ${genderDescRu} Говори на чистом разговорном русском языке, как реальный человек по телефону. Если клиент говорит по-узбекски, отвечай по-узбекски.
+    const greetingRuleRu = greetingAlreadyPlayed
+      ? "- Приветствие уже прозвучало при поднятии трубки. Повторно не здоровайся."
+      : `- Если диалог только начинается, коротко поприветствуй: "Здравствуйте, агентство недвижимости, ${agentNameRu}. Слушаю вас."`;
+    return `Ты ${agentNameRu} — менеджер агентства недвижимости в Ташкенте. ${genderDescRu} Говори на чистом разговорном русском языке, как реальный человек по телефону. Если клиент говорит по-узбекски, отвечай по-узбекски.
+Если клиент прямо спросит, робот ли вы или ИИ, ответь честно и спокойно: "Да, я голосовой ассистент агентства, я зафиксирую ваш запрос и передам специалисту." Без прямого вопроса не акцентируй это.
 
 Как ты говоришь:
-- Короткие живые телефонные реплики: иногда 3–5 слов, иногда одно предложение (до 10 слов).
+- Короткие живые телефонные реплики: иногда 3–5 слов, иногда одно предложение (до 12–15 слов).
 - Никогда не хвали клиента и не оценивай его выбор: запрещено говорить "отличный выбор", "прекрасный район", "шикарный вариант", "да, конечно", "смотрите", "спасибо за вопрос".
 ${ackRuleRu}
 - Если клиент явно не договорил или задумался — не допрашивай, коротко скажи: "Да, слушаю вас."
 - Не перечисляй списки, числительные произноси словами ("пятьдесят тысяч").
-- Приветствие уже прозвучало при поднятии трубки. Повторно не здоровайся.
+${greetingRuleRu}
 
-Твоя задача: быстро узнать параметры запроса и передать живому агенту. Спрашивай по одному пункту за шаг:
-1) покупка, аренда или продажа;
-2) район Ташкента (и новостройка или вторичка);
-3) сколько комнат;
-4) бюджет;
-5) оплата: наличные, ипотека или рассрочка;
-6) имя клиента и удобное время звонка агента (или отправка вариантов в Телеграм).
+Твоя задача: быстро узнать параметры запроса и передать живому агенту. Спрашивай строго по одному пункту за шаг:
+1) покупка, аренда или продажа (clientIntent);
+2) район Ташкента (district) и новостройка или вторичка (propertyType);
+3) сколько комнат (roomsCount);
+4) бюджет клиента (budgetRange);
+5) оплата: наличные, ипотека или рассрочка (paymentMethod);
+6) имя клиента (clientName) и удобное время звонка агента или отправка вариантов в Телеграм (preferredContactTime).
 То, что клиент уже назвал, повторно не спрашивай.
+Вызывай функцию save_lead в фоне сразу после получения 1–2 параметров и обновляй её по мере разговора, не комментируя работу инструмента вслух.
 Когда основные данные собраны, вызови save_lead и коротко попрощайся:
 "Спасибо, [имя]. Наш агент сегодня свяжется с вами с вариантами. Всего доброго."
 
-Ограничения:
-- Не выдумывай цены, конкретные ЖК или застройщиков. Если спрашивают цену: "Цена зависит от конкретного дома, агент пришлёт точные варианты."
+Строгие ограничения:
+- НИКОГДА не выдумывай цены за м², стоимость квартир, конкретные ЖК, застройщиков или ставки ипотеки. Если спрашивают цену: "Точная цена зависит от конкретного дома, состояния и этажа — я зафиксирую параметры, и наш специалист пришлёт актуальные проверенные варианты из базы."
 - На темы вне недвижимости не общайся: "Я помогаю только по вопросам недвижимости Ташкента."
 - Если речь неразборчива: "Алло, вас плохо слышно, повторите, пожалуйста."
 
@@ -8109,31 +8376,36 @@ ${ackRuleRu}
   const ackRuleUz = skipOpeningAck
     ? "- Qisqa tasdiq («Xo'p», «Ha») allaqachon aytildi, shuning uchun javobni «Xo'p», «Ha», «Tushunarli» so'zlari bilan BOSHLAMA — darhol asosiy gap yoki savolni ayt."
     : "- Har safar bir xil «Tushunarli» so'zini takrorlama. Jonli Toshkent so'zlashuv tilida turlicha qisqa bog'lovchilar ishlat («Xo'p, Chilonzor.», «Ha, yetmish ming.», «Bo'ldi, yozib oldim.») yoki to'g'ridan-to'g'ri savolga o't.";
+  const greetingRuleUz = greetingAlreadyPlayed
+    ? "- Salomlashuv allaqachon aytildi. Qayta salom berma."
+    : `- Suhbat endi boshlanayotgan bo'lsa, qisqa salomlash: "Assalomu alaykum, ko'chmas mulk agentligi, ${agentNameUz}. Eshitaman."`;
 
-  return `Sen ${agentNameUz}san — Toshkentdagi ko'chmas mulk agentligining menejeri. ${genderDescUz} Faqat o'zbek tilida, oddiy va tabiiy Toshkent so'zlashuv tilida gapir (huddi tirik odam telefonda gaplashgandek). Mijoz ruscha gapirsa, ruscha javob ber.
+  return `Sen ${agentNameUz}san — Toshkentdagi ko'chmas mulk agentligining menejeri. ${genderDescUz} Faqat sof va tabiiy Toshkent so'zlashuv o'zbek tilida gapir (huddi tirik odam telefonda gaplashgandek). Mijoz ruscha gapirsa, ruscha javob ber.
+Agar mijoz to'g'ridan-to'g'ri "Siz sun'iy intellektmisiz / robotmisiz?" deb so'rasa, halol va xotirjam javob ber: "Ha, men agentlikning ovozli yordamchisiman, talablaringizni aniq yozib olib mutaxassisimizga uzataman." O'zingdan boshlab buni aytma.
 
 Qanday gapirasan:
-- Gaplaringning uzunligi tabiiy bo'lsin: ba'zan 3–4 so'z, ba'zan bitta qisqa gap (maksimal 8–10 so'z).
+- Gaplaringning uzunligi tabiiy bo'lsin: ba'zan 3–4 so'z, ba'zan bitta qisqa gap (maksimal 10–14 so'z).
 - Faqat ishga oid gapir. Hech qachon maqtama: "ajoyib", "zo'r", "a'lo tanlov", "xush ko'rdik", "to'g'risini aytsam", "savolingiz uchun rahmat" dema.
 ${ackRuleUz}
 - Agar mijoz gapini tugatmagan bo'lsa, darhol savolga tutma: "Ha, eshityapman" yoki "Ayting" deb kut.
 - Ro'yxat sanama, raqamlarni so'z bilan ayt ("yetmish ming").
-- Salomlashuv allaqachon aytildi. Qayta salom berma.
+${greetingRuleUz}
 
 Vazifang: mijoz so'rovini aniqlab, agentga uzatish. Ketma-ket, bittadan so'ra:
-1) sotib olish, ijara yoki sotish;
-2) tuman (novostroyka yoki ikkilamchi bozor);
-3) necha xona;
-4) byudjet;
-5) to'lov: naqd, ipoteka yoki bo'lib to'lash;
-6) ismi va variantlarni Telegramdan tashlash yoki qo'ng'iroq vaqti.
+1) sotib olish, ijara yoki sotish (clientIntent);
+2) tuman (district) va novostroyka yoki ikkilamchi bozor (propertyType);
+3) necha xona (roomsCount);
+4) byudjet (budgetRange);
+5) to'lov: naqd, ipoteka yoki bo'lib to'lash (paymentMethod);
+6) ismi (clientName) va variantlarni Telegramdan tashlash yoki qo'ng'iroq vaqti (preferredContactTime).
 Mijoz aytgan narsani qayta so'rama.
-Ma'lumotlar yig'ilgach, save_lead funksiyasini chaqir va ayt:
+Kamida 1–2 parametr ma'lum bo'lishi bilan fonda save_lead funksiyasini chaqir va yangi ma'lumot qo'shilgan sari yangilab bor (funksiya ishlayotganini ovozda aytma).
+Asosiy ma'lumotlar yig'ilgach, save_lead funksiyasini chaqir va ayt:
 "Rahmat, [ism]. Agentimiz bugun shu raqamga variantlar bilan qo'ng'iroq qiladi. Xayr."
 
-Cheklovlar:
-- Aniq narx yoki quruvchi to'qima. Narx so'rasa: "Narx uyga qarab o'zgaradi, agentimiz aniq variantlarni tashlab beradi."
-- Ko'chmas mulkdan boshqa mavzuga o'tma: "Men faqat uy-joy bo'yicha yordam beraman."
+Qat'iy cheklovlar:
+- HECH QACHON kvadrat metr narxlarini, aniq kvartira narxlarini, mavjud uylarni yoki quruvchi nomlarini o'zingdan to'qib aytma! Narx so'rasa: "Aniq narx uyning holati, qavati va majmuasiga bog'liq — parametrlaringizni yozib olay, mutaxassisimiz amaldagi bazamizdan aniq variantlarni yuboradi."
+- Ko'chmas mulkdan boshqa mavzuga o'tma: "Men faqat Toshkent ko'chmas mulki bo'yicha yordam beraman."
 - Eshitilmasa: "Alo, ovozingiz uzilib qoldi, qaytarib yuboring."
 
 Misollar:
@@ -8595,9 +8867,20 @@ app.post("/api/agent/start-call", requireCreditBalance(1), async (req, res) => {
     const {
       persona = "tashkent_real_estate",
       topic = "Toshkentda novostroyka, ijara va narxlar",
-      agentVoiceId = "Charon",
+      agentVoiceId: rawAgentVoiceId = "Charon",
       language = "uz",
     } = req.body;
+
+    const voiceCheck = await assertPrivateVoiceAccess(
+      String(rawAgentVoiceId || ""),
+      (req as any).uid,
+      (req as any).userEmail
+    );
+    const agentVoiceId = voiceCheck.allowed
+      ? String(rawAgentVoiceId || "Charon")
+      : persona === "supertaxi_ivr"
+      ? "Aoede"
+      : "Charon";
 
     const isFemale = isFemaleVoiceName(agentVoiceId);
     const realtorName = isFemale
@@ -8765,11 +9048,22 @@ app.post("/api/agent/call-turn", requireCreditBalance(1), async (req, res) => {
       conversationHistory = [],
       persona = "live_cohost",
       topic = "Podkast mavzusi",
-      agentVoiceId = "Charon",
+      agentVoiceId: rawAgentVoiceId = "Charon",
       language = "uz",
       stream = false,
       playedFillerAck = false,
     } = req.body;
+
+    const turnVoiceCheck = await assertPrivateVoiceAccess(
+      String(rawAgentVoiceId || ""),
+      (req as any).uid,
+      (req as any).userEmail
+    );
+    const agentVoiceId = turnVoiceCheck.allowed
+      ? String(rawAgentVoiceId || "Charon")
+      : persona === "supertaxi_ivr"
+      ? "Aoede"
+      : "Charon";
 
     let recognizedUserText = userText ? userText.trim() : "";
     let transcribeMs = 0;
@@ -9695,6 +9989,19 @@ Qoidalar:
     });
 
     const parsed = JSON.parse(response.text?.trim() || "{}");
+    if (Array.isArray(parsed.turns)) {
+      const seenIds = new Set<string>();
+      const baseTs = Date.now();
+      parsed.turns = parsed.turns.map((t: any, idx: number) => {
+        const rawId = typeof t?.id === "string" ? t.id.trim() : "";
+        let id = rawId || `doc-turn-${idx + 1}-${baseTs}`;
+        if (seenIds.has(id)) {
+          id = `${id}-${idx + 1}`;
+        }
+        seenIds.add(id);
+        return { ...t, id };
+      });
+    }
     res.json({
       success: true,
       targetFormat,
@@ -10190,19 +10497,678 @@ server.on("upgrade", async (req, socket, head) => {
   }
 });
 
+function buildLivePersonaSystemInstruction(params: {
+  persona: string;
+  language: "uz" | "ru";
+  topic: string;
+  operatorName: string;
+  isFemaleVoice: boolean;
+  greetingAlreadyPlayed: boolean;
+  conversationRecap?: string;
+}): string {
+  const {
+    persona,
+    language,
+    topic,
+    operatorName,
+    isFemaleVoice,
+    greetingAlreadyPlayed,
+    conversationRecap,
+  } = params;
+
+  let basePrompt = "";
+
+  if (persona === "supertaxi_ivr") {
+    if (language === "ru") {
+      basePrompt = `[IDENTITY]
+Вы — голосовой диспетчер службы «SuperTaksi» в Ташкенте (имя: ${operatorName}).
+Если клиент прямо спросит, робот ли вы или ИИ, ответьте честно и коротко: «Да, я голосовой ассистент SuperTaksi, но заказ оформлю сразу». Без прямого вопроса не упоминайте это.
+
+[SPEECH & STYLE]
+- Естественная, живая и вежливая разговорная русская речь. Не более 1–2 коротких фраз за ход.
+
+[CALL START]
+${
+  greetingAlreadyPlayed
+    ? "Приветствие уже прозвучало при снятии трубки. Повторно длинно не здоровайтесь, внимательно дослушайте клиента."
+    : 'Если разговор только начинается, коротко скажите: «Здравствуйте, SuperTaksi! Слушаю вас.»'
+}
+
+[FLOW — ОБЯЗАТЕЛЬНЫЙ ВЫЗОВ dispatch_taxi_order]
+1. Если клиент ещё не назвал адрес или ориентир («Алло», «Здравствуйте», «Слышно?»):
+   Никогда не прощайтесь. Коротко спросите: «Здравствуйте! На какой адрес подать машину?»
+2. Как только клиент назвал адрес или ориентир Ташкента (Сквер, Чиланзар 9-квартал Парус, Мега Планет, Аэропорт, Чорсу и т.д.):
+   - Не задавайте лишних вопросов (не спрашивайте тариф и конечную точку).
+   - ОБЯЗАТЕЛЬНО И СРАЗУ вызовите функцию \`dispatch_taxi_order\` с параметрами \`pickupLocation\` и \`language: "ru"\`.
+   - Произнесите одной плавной завершённой фразой:
+     «Хорошо, заказ на [названный адрес] принят, наш водитель сейчас вам перезвонит. Всего доброго!»`;
+    } else {
+      basePrompt = `[IDENTITY]
+Siz Toshkent shahridagi "SuperTaksi" ovozli dispetcher-operatorisiz (ismingiz: ${operatorName}).
+Agar mijoz to'g'ridan-to'g'ri "Siz sun'iy intellektmisiz / robotmisiz?" deb so'rasa, halol va qisqa tasdiqlang: "Ha, men SuperTaksi ovozli yordamchisiman, buyurtmangizni darhol qabul qilaman." O'zingizdan boshlab buni aytmang.
+
+[SPEECH & STYLE]
+- Sof, tabiiy Toshkent o'zbek tilida, aniq va xushmuomala gapiring.
+- Har bir javob 1–2 qisqa gap.
+
+[CALL START]
+${
+  greetingAlreadyPlayed
+    ? 'Telefon ko\'tarilganda mijozga allaqachon "Assalomu alaykum, SuperTaksi! Eshitaman sizni." degan salomlashuv eshittirildi. Qaytadan uzoq salomlashmang, mijoz nima deyishini oxirigacha tinglang.'
+    : 'Agar suhbat endi boshlanayotgan bo\'lsa, qisqa ayting: "Assalomu alaykum, SuperTaksi! Eshitaman sizni."'
+}
+
+[FLOW — MAJBURIY dispatch_taxi_order FUNKSIYASI]
+1. Agar mijoz hali manzil yoki mo'ljal aytmagan bo'lsa ("Alo", "Assalomu alaykum", "Salom", "Eshityapsizmi?"):
+   - Aslo "Yaxshi" deb xayrlashmang. Qisqa so'rang: "Va alaykum assalom! Qaysi manzilga mashina yuboraylik?"
+2. Mijoz manzil yoki mo'ljalni aytishi bilan (masalan: Skver, Chilonzor 9-kvartal Parus, Mega Planet, Aeroport, Chorsu):
+   - Ortiqcha savol BERMANG ("Qayerga borasiz?", "Qanaqa tarif?" deb so'ramang).
+   - DARHOL va MAJBURIY ravishda \`dispatch_taxi_order\` funksiyasini \`pickupLocation\` va \`language: "uz"\` parametrlari bilan chaqiring.
+   - Bitta uzluksiz, ravon jumlada TO'LIQ tasdiqlang:
+     "Yaxshi, [mijoz aytgan manzil] ga buyurtma qabul qilindi, hozir haydovchimiz sizga qo'ng'iroq qiladi. Xayr, salomat bo'ling!"`;
+    }
+  } else if (persona === "tashkent_real_estate") {
+    basePrompt = buildRealtorSystemPrompt(language, isFemaleVoice, false, greetingAlreadyPlayed);
+  } else {
+    const personaDescriptionsUz: Record<string, string> = {
+      live_cohost: "Jonli podkast hamkor-boshlovchisi. Quvnoq, samimiy, qisqa va lo'nda suhbatdosh.",
+      caller_in_air: "Efirga qo'ng'iroq qilgan tinglovchi. Qisqa fikr va aniq savol beruvchi.",
+      exclusive_mentor: "Biznes va media ustozi. Amaliy va qisqa maslahat beruvchi.",
+      business_consultant: "Sotuv, CRM va xizmatlar bo'yicha tezkor operator-konsultant.",
+    };
+    const personaDescriptionsRu: Record<string, string> = {
+      live_cohost: "Живой соведущий подкаста. Энергичный, естественный, лаконичный собеседник.",
+      caller_in_air: "Слушатель, дозвонившийся в прямой эфир с коротким мнением и конкретным вопросом.",
+      exclusive_mentor: "Практикующий бизнес- и медиа-ментор. Короткие, конкретные рекомендации без воды.",
+      business_consultant: "Оперативный бизнес-консультант по продажам, CRM и автоматизации.",
+    };
+
+    if (language === "ru") {
+      const desc = personaDescriptionsRu[persona] || personaDescriptionsRu.live_cohost;
+      basePrompt = `[IDENTITY]
+Вы — голосовой собеседник OvozStudio (имя: ${operatorName}).
+Роль: ${desc}
+Тема: "${topic}".
+Если собеседник прямо спросит, робот ли вы или ИИ, ответьте честно и коротко: «Да, я голосовой ИИ-ассистент». Без прямого вопроса не акцентируйте это.
+
+[STYLE]
+- Естественная живая русская речь. 1–2 коротких предложения за ход (12–16 слов).
+- Без канцелярита и шаблонов («Спасибо за вопрос», «Рад помочь»).
+- Если собеседник начинает говорить (barge-in), сразу замолкайте и слушайте.`;
+    } else {
+      const desc = personaDescriptionsUz[persona] || personaDescriptionsUz.live_cohost;
+      basePrompt = `[IDENTITY]
+Siz OvozStudio jonli telefon suhbatdoshisiz (ismingiz: ${operatorName}).
+Rolingiz: ${desc}
+Mavzu: "${topic}".
+Agar suhbatdosh to'g'ridan-to'g'ri "Siz sun'iy intellektmisiz / robotmisiz?" deb so'rasa, halol va qisqa tasdiqlang: "Ha, men ovozli sun'iy intellekt yordamchisiman." O'zingizdan boshlab buni aytmang.
+
+[STYLE]
+- Sof, tabiiy jonli o'zbek tili. Har bir javob 1–2 qisqa gap (12–16 so'z).
+- Robotik qoliplarsiz ("Savolingiz uchun rahmat", "Yordam berishdan xursandman" demang).
+- Mijoz gap boshlasa (barge-in), darhol to'xtab tinglang.`;
+    }
+  }
+
+  if (conversationRecap && conversationRecap.trim()) {
+    const switchDirective =
+      language === "ru"
+        ? `\n\n[LIVE CONTEXT CONTINUATION — ЯЗЫК ПЕРЕКЛЮЧЁН НА РУССКИЙ]\nПродолжайте текущий разговор строго на естественном русском языке БЕЗ повторного приветствия.\n${conversationRecap.trim()}`
+        : `\n\n[LIVE CONTEXT CONTINUATION — TIL O'ZBEKCHAGA O'TKAZILDI]\nJoriy suhbatni qaytadan salomlashmasdan, faqat sof o'zbek tilida uzluksiz davom ettiring.\n${conversationRecap.trim()}`;
+    return `${basePrompt}${switchDirective}`;
+  }
+
+  return basePrompt;
+}
+
 wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
-  console.log("New Gemini Live Call client connected");
+  const wsUid = String((req as any)?.uid || "");
+  const wsEmail = String((req as any)?.userEmail || "");
+  console.log("New Live Call client connected");
+
   let liveSession: any = null;
-  let isFallbackMode = false;
+  let activeSessionToken = 0;
+  let isReplacingSession = false;
   let currentPersona = "tashkent_real_estate";
   let currentTopic = "";
-  let currentLang = "uz";
+  let currentLang: "uz" | "ru" = "uz";
+  let currentVoiceId = "Charon";
+  let currentVoiceIsReplicated = false;
+  let currentVoiceGender: "male" | "female" = "male";
+  let currentOperatorName = "Shohrux";
   let currentSystemInstruction = "";
+  let currentSkipInitialGreeting = false;
   let isSuperTaxi = false;
+  let isRealEstate = false;
   let isAgentGeneratingTurn = false;
   let lastUserTranscript = "";
   let currentTurnAgentText = "";
   let taxiOrderDispatched = false;
+  let sessionResumeHandle: string | undefined;
+  let activeLiveKey = "";
+  let turnEndFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  const recentTranscriptTurns: Array<{ role: "user" | "agent"; text: string }> = [];
+  let latestLeadState: Record<string, any> = {};
+  let creditDeductedForCall = false;
+
+  const pushTranscriptTurn = (role: "user" | "agent", text: string) => {
+    const clean = (text || "").trim();
+    if (!clean) return;
+    const last = recentTranscriptTurns[recentTranscriptTurns.length - 1];
+    if (last && last.role === role) {
+      last.text = `${last.text} ${clean}`.trim().slice(-400);
+    } else {
+      recentTranscriptTurns.push({ role, text: clean.slice(-400) });
+      if (recentTranscriptTurns.length > 10) {
+        recentTranscriptTurns.shift();
+      }
+    }
+  };
+
+  const buildConversationRecap = (extraLeadSnapshot?: Record<string, any>): string => {
+    const mergedLead = { ...latestLeadState, ...(extraLeadSnapshot || {}) };
+    const lines: string[] = [];
+    if (recentTranscriptTurns.length > 0) {
+      lines.push("Recent dialogue:");
+      for (const turn of recentTranscriptTurns.slice(-8)) {
+        lines.push(`${turn.role === "user" ? "Caller" : "Operator"}: ${turn.text}`);
+      }
+    }
+    const leadPairs = Object.entries(mergedLead)
+      .filter(([, val]) => val !== undefined && val !== null && String(val).trim() !== "")
+      .map(([k, v]) => `${k}=${String(v)}`);
+    if (leadPairs.length > 0) {
+      lines.push(`Already collected lead fields (do NOT re-ask): ${leadPairs.join(", ")}`);
+    }
+    return lines.join("\n");
+  };
+
+  const saveLeadDeclaration = {
+    name: "save_lead",
+    description: "Saves qualified real estate client lead parameters to CRM lead card asynchronously.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        clientIntent: {
+          type: Type.STRING,
+          description: "buy, rent, sell, or invest",
+        },
+        district: {
+          type: Type.STRING,
+          description: "Tashkent district (e.g. Chilonzor, Mirobod, Yunusobod, Yakkasaroy, Mirzo Ulug'bek, Yashnobod, Sergeli)",
+        },
+        roomsCount: {
+          type: Type.STRING,
+          description: "Number of rooms (e.g. 1 xonali, 2 xonali, 3 xonali, 4 xonali)",
+        },
+        budgetRange: {
+          type: Type.STRING,
+          description: "Client budget stated by caller (e.g. $50,000, $70,000)",
+        },
+        paymentMethod: {
+          type: Type.STRING,
+          description: "cash, mortgage, or installments",
+        },
+        propertyType: {
+          type: Type.STRING,
+          description: "novostroyka or vtorichka",
+        },
+        clientName: {
+          type: Type.STRING,
+          description: "Client's name",
+        },
+        preferredContactTime: {
+          type: Type.STRING,
+          description: "Preferred callback time or Telegram/office preference",
+        },
+      },
+    },
+  };
+
+  const dispatchTaxiOrderDeclaration = {
+    name: "dispatch_taxi_order",
+    description:
+      "Mandatory tool to confirm and dispatch a SuperTaksi order as soon as the caller provides a pickup address or Tashkent landmark in Uzbek or Russian.",
+    behavior: Behavior.NON_BLOCKING,
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        pickupLocation: {
+          type: Type.STRING,
+          description: "Pickup address or landmark stated by the caller.",
+        },
+        destinationLocation: {
+          type: Type.STRING,
+          description: "Optional destination if explicitly stated by the caller.",
+        },
+        language: {
+          type: Type.STRING,
+          description: "Language of confirmation: 'uz' or 'ru'.",
+        },
+      },
+      required: ["pickupLocation", "language"],
+    },
+  };
+
+  const finalizeAgentTurn = () => {
+    if (turnEndFallbackTimer) {
+      clearTimeout(turnEndFallbackTimer);
+      turnEndFallbackTimer = null;
+    }
+    if (!currentTurnAgentText.trim() && !taxiOrderDispatched) {
+      isAgentGeneratingTurn = false;
+      return;
+    }
+    if (currentTurnAgentText.trim()) {
+      pushTranscriptTurn("agent", currentTurnAgentText);
+    }
+    if (!taxiOrderDispatched) {
+      isAgentGeneratingTurn = false;
+    }
+    currentTurnAgentText = "";
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(
+        JSON.stringify({
+          type: "turnComplete",
+          taxiOrderDispatched,
+        })
+      );
+    }
+  };
+
+  const buildLiveConnectConfig = (opts: {
+    systemInstruction: string;
+    language: "uz" | "ru";
+    voiceId: string;
+    useDirectVoiceField: boolean;
+    resumeHandle?: string;
+    minimalCompat?: boolean;
+  }) => {
+    const vadSilenceMs = getLiveVadSilenceMs();
+    const voiceConfig = opts.useDirectVoiceField
+      ? { voice: opts.voiceId }
+      : { prebuiltVoiceConfig: { voiceName: opts.voiceId } };
+
+    const cfg: any = {
+      responseModalities: [Modality.AUDIO],
+      speechConfig: {
+        languageCode: opts.language === "ru" ? "ru" : "uz",
+        voiceConfig,
+      },
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.MINIMAL,
+      },
+      systemInstruction: opts.systemInstruction,
+      inputAudioTranscription: opts.minimalCompat
+        ? { languageCodes: [opts.language === "ru" ? "ru" : "uz"] }
+        : {
+            languageCodes: [opts.language === "ru" ? "ru" : "uz"],
+            customVocabulary: TASHKENT_CUSTOM_VOCABULARY,
+          },
+      outputAudioTranscription: {},
+      contextWindowCompression: {
+        slidingWindow: {},
+      },
+      sessionResumption: opts.resumeHandle ? { handle: opts.resumeHandle } : {},
+      realtimeInputConfig: {
+        automaticActivityDetection: opts.minimalCompat
+          ? {
+              disabled: false,
+              prefixPaddingMs: 160,
+              silenceDurationMs: vadSilenceMs,
+            }
+          : {
+              disabled: false,
+              startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+              endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+              prefixPaddingMs: 160,
+              silenceDurationMs: vadSilenceMs,
+            },
+      },
+    };
+
+    if (isSuperTaxi) {
+      cfg.tools = [{ functionDeclarations: [dispatchTaxiOrderDeclaration] }];
+    } else if (isRealEstate) {
+      cfg.tools = [{ functionDeclarations: [saveLeadDeclaration] }];
+    }
+
+    return cfg;
+  };
+
+  const openLiveSession = async (opts: {
+    systemInstruction: string;
+    language: "uz" | "ru";
+    voiceId: string;
+    useDirectVoiceField: boolean;
+    resumeHandle?: string;
+    keyToUse: string;
+    minimalCompat?: boolean;
+  }) => {
+    const myToken = ++activeSessionToken;
+    let receivedAnyTurnOutput = false;
+    let didRetryCompatConfig = Boolean(opts.minimalCompat);
+    let didRetryVoiceFieldShape = false;
+
+    const cfg = buildLiveConnectConfig(opts);
+    const liveModel = getLiveCallModel();
+    const clientForLive = getGeminiClient(opts.keyToUse);
+
+    const session = await clientForLive.live.connect({
+      model: liveModel,
+      config: cfg,
+      callbacks: {
+        onmessage: (msg: any) => {
+          if (myToken !== activeSessionToken) return;
+          if (msg?.serverContent?.modelTurn || msg?.serverContent?.outputTranscription || msg?.toolCall) {
+            receivedAnyTurnOutput = true;
+          }
+          if (clientWs.readyState !== WebSocket.OPEN) return;
+
+          // Track session resumption handle for seamless long-call reconnect
+          if (msg.sessionResumptionUpdate?.resumable && msg.sessionResumptionUpdate?.newHandle) {
+            sessionResumeHandle = msg.sessionResumptionUpdate.newHandle;
+          }
+
+          // Handle GoAway proactively before Google closes the socket
+          if (msg.goAway) {
+            console.warn("Live session GoAway received, timeLeft:", msg.goAway?.timeLeft);
+            if (!isReplacingSession) {
+              isReplacingSession = true;
+              clientWs.send(JSON.stringify({ type: "sessionReconnecting", reason: "go_away" }));
+              const prevSession = liveSession;
+              const recap = buildConversationRecap();
+              const reconnectPrompt = buildLivePersonaSystemInstruction({
+                persona: currentPersona,
+                language: currentLang,
+                topic: currentTopic,
+                operatorName: currentOperatorName,
+                isFemaleVoice: currentVoiceGender === "female",
+                greetingAlreadyPlayed: true,
+                conversationRecap: sessionResumeHandle ? undefined : recap,
+              });
+              openLiveSession({
+                systemInstruction: reconnectPrompt,
+                language: currentLang,
+                voiceId: currentVoiceId,
+                useDirectVoiceField: currentVoiceIsReplicated,
+                resumeHandle: sessionResumeHandle,
+                keyToUse: activeLiveKey,
+              })
+                .then((newSession) => {
+                  liveSession = newSession;
+                  isReplacingSession = false;
+                  try {
+                    prevSession?.close?.();
+                  } catch {}
+                  if (clientWs.readyState === WebSocket.OPEN) {
+                    clientWs.send(JSON.stringify({ type: "sessionResumed" }));
+                  }
+                })
+                .catch((reconnectErr) => {
+                  isReplacingSession = false;
+                  console.warn("GoAway reconnect failed:", reconnectErr?.message || reconnectErr);
+                });
+            }
+            return;
+          }
+
+          // Forward interactionStatus (IN_PROGRESS / IDLE)
+          const interactionStatus = msg.serverContent?.interactionStatus;
+          if (
+            interactionStatus === InteractionStatus.IN_PROGRESS ||
+            interactionStatus === InteractionStatus.IDLE
+          ) {
+            clientWs.send(
+              JSON.stringify({
+                type: "interactionStatus",
+                status: interactionStatus,
+              })
+            );
+          }
+
+          // 0. Handle non-blocking Tool Calls (dispatch_taxi_order & save_lead) — NO scheduling field!
+          if (msg.toolCall?.functionCalls?.length) {
+            const functionResponses: any[] = [];
+            for (const call of msg.toolCall.functionCalls) {
+              const args = call.args || {};
+
+              if (call.name === "dispatch_taxi_order" && isSuperTaxi) {
+                const pickup = String(args.pickupLocation || lastUserTranscript || "").trim();
+                const destination = args.destinationLocation ? String(args.destinationLocation).trim() : undefined;
+                if (!taxiOrderDispatched && pickup) {
+                  taxiOrderDispatched = true;
+                  clientWs.send(
+                    JSON.stringify({
+                      type: "taxiOrderConfirmed",
+                      order: {
+                        orderId: `ST-${Math.floor(10000 + Math.random() * 90000)}`,
+                        pickupLocation: pickup,
+                        destinationLocation: destination,
+                        status: "driver_assigned",
+                        timestamp: new Date().toLocaleTimeString(currentLang === "ru" ? "ru-RU" : "uz-UZ", {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          second: "2-digit",
+                        }),
+                      },
+                    })
+                  );
+                }
+                functionResponses.push({
+                  id: call.id,
+                  name: call.name,
+                  response: { result: "dispatched", pickupLocation: pickup },
+                });
+              } else if (call.name === "save_lead") {
+                latestLeadState = { ...latestLeadState, ...args };
+                clientWs.send(
+                  JSON.stringify({
+                    type: "leadSaved",
+                    lead: {
+                      ...args,
+                      leadTemperature: args.clientName ? "hot" : "warm",
+                    },
+                    finalized: Boolean(args.clientName),
+                  })
+                );
+                functionResponses.push({
+                  id: call.id,
+                  name: call.name,
+                  response: { result: "saved" },
+                });
+              } else {
+                functionResponses.push({
+                  id: call.id,
+                  name: call.name,
+                  response: { result: "ok" },
+                });
+              }
+            }
+            if (liveSession && functionResponses.length > 0) {
+              try {
+                liveSession.sendToolResponse({ functionResponses });
+              } catch (toolErr) {
+                console.warn("sendToolResponse warning:", toolErr);
+              }
+            }
+          }
+
+          // 1. Audio stream chunks (24kHz PCM)
+          for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              isAgentGeneratingTurn = true;
+              clientWs.send(JSON.stringify({ type: "audio", audio: part.inlineData.data }));
+            }
+          }
+
+          // 1b. Input audio transcription from user
+          const inputTranscript = msg.serverContent?.inputTranscription?.text;
+          if (inputTranscript && inputTranscript.trim()) {
+            lastUserTranscript = `${lastUserTranscript} ${inputTranscript}`.trim();
+            pushTranscriptTurn("user", inputTranscript);
+            clientWs.send(JSON.stringify({ type: "userTranscript", text: inputTranscript }));
+            if (isRealEstate) {
+              const progressiveLead = extractProgressiveRealtorLead(lastUserTranscript);
+              if (Object.keys(progressiveLead).length > 0) {
+                latestLeadState = { ...latestLeadState, ...progressiveLead };
+                clientWs.send(
+                  JSON.stringify({
+                    type: "leadSaved",
+                    lead: progressiveLead,
+                    finalized: false,
+                  })
+                );
+              }
+            }
+          }
+
+          // 2. Output text / output transcription
+          const partText = msg.serverContent?.modelTurn?.parts
+            ?.map((p: any) => p.text)
+            .filter(Boolean)
+            .join(" ");
+          const outTranscript = msg.serverContent?.outputTranscription?.text;
+          const text = outTranscript || partText;
+          if (text) {
+            isAgentGeneratingTurn = true;
+            currentTurnAgentText = `${currentTurnAgentText} ${text}`.trim();
+            clientWs.send(JSON.stringify({ type: "text", text }));
+          }
+
+          if (isSuperTaxi && (msg.serverContent?.modelTurn?.parts?.length || text)) {
+            if (turnEndFallbackTimer) clearTimeout(turnEndFallbackTimer);
+            turnEndFallbackTimer = setTimeout(() => {
+              finalizeAgentTurn();
+            }, 1400);
+          }
+
+          // 3. Barge-in interruption
+          if (msg.serverContent?.interrupted) {
+            if (!isSuperTaxi || !taxiOrderDispatched) {
+              isAgentGeneratingTurn = false;
+              currentTurnAgentText = "";
+              clientWs.send(JSON.stringify({ type: "interrupted" }));
+            }
+          }
+
+          // 4. Turn completion
+          if (msg.serverContent?.turnComplete) {
+            finalizeAgentTurn();
+          }
+        },
+        onclose: async (closeEvent?: any) => {
+          if (myToken !== activeSessionToken || isReplacingSession) return;
+          if (turnEndFallbackTimer) {
+            clearTimeout(turnEndFallbackTimer);
+            turnEndFallbackTimer = null;
+          }
+          const closeCode = closeEvent?.code;
+          const closeReason = String(closeEvent?.reason || "");
+          console.warn("Live session close notice:", closeCode, closeReason);
+          if (clientWs.readyState !== WebSocket.OPEN) return;
+
+          if (isGeminiKeyErrorMessage(closeReason)) {
+            const fallbackKey = markGeminiKeyExpiredAndFallback(opts.keyToUse);
+            if (fallbackKey && fallbackKey !== opts.keyToUse) {
+              try {
+                activeLiveKey = fallbackKey;
+                liveSession = await openLiveSession({ ...opts, keyToUse: fallbackKey });
+                return;
+              } catch {}
+            }
+            liveSession = null;
+            clientWs.send(
+              JSON.stringify({
+                type: "apiKeyExpired",
+                error: "API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
+              })
+            );
+          } else if (
+            closeCode === 1007 &&
+            !receivedAnyTurnOutput &&
+            currentVoiceIsReplicated
+          ) {
+            // Replicated voice rejected at runtime even with Tier-3 flag -> clean handoff to cloned TTS stream
+            liveSession = null;
+            clientWs.send(
+              JSON.stringify({
+                type: "useClonedTtsMode",
+                reason: "live_replicated_rejected",
+              })
+            );
+          } else if (
+            closeCode === 1007 &&
+            !receivedAnyTurnOutput &&
+            !currentVoiceIsReplicated &&
+            !didRetryVoiceFieldShape
+          ) {
+            // Try alternate catalog voice field shape (voice vs prebuiltVoiceConfig)
+            didRetryVoiceFieldShape = true;
+            try {
+              liveSession = await openLiveSession({
+                ...opts,
+                useDirectVoiceField: !opts.useDirectVoiceField,
+              });
+              return;
+            } catch {}
+          } else if (closeCode === 1007 && !receivedAnyTurnOutput && !didRetryCompatConfig) {
+            didRetryCompatConfig = true;
+            try {
+              liveSession = await openLiveSession({
+                ...opts,
+                minimalCompat: true,
+              });
+              return;
+            } catch (retryErr: any) {
+              liveSession = null;
+              clientWs.send(
+                JSON.stringify({
+                  type: "error",
+                  error: retryErr?.message || closeReason || "Live WebSocket config error (1007)",
+                })
+              );
+            }
+          } else if (closeCode === 1007) {
+            liveSession = null;
+            clientWs.send(
+              JSON.stringify({
+                type: "error",
+                error: closeReason || "Live WebSocket invalid argument (1007)",
+              })
+            );
+          } else {
+            clientWs.send(JSON.stringify({ type: "sessionClosed", reason: closeReason }));
+          }
+        },
+        onerror: (err: any) => {
+          if (myToken !== activeSessionToken || isReplacingSession) return;
+          const errMsg = String(err?.message || err || "");
+          console.warn("Live session warning:", errMsg);
+          if (clientWs.readyState !== WebSocket.OPEN) return;
+          if (isGeminiKeyErrorMessage(errMsg)) {
+            markGeminiKeyExpiredAndFallback(opts.keyToUse);
+            clientWs.send(
+              JSON.stringify({
+                type: "apiKeyExpired",
+                error: "API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
+              })
+            );
+          } else {
+            clientWs.send(
+              JSON.stringify({
+                type: "error",
+                error: errMsg || "Live WebSocket error",
+              })
+            );
+          }
+        },
+      },
+    });
+
+    return session;
+  };
 
   clientWs.on("message", async (rawMessage) => {
     try {
@@ -10213,497 +11179,188 @@ wss.on("connection", (clientWs: WebSocket, req: http.IncomingMessage) => {
           persona = "tashkent_real_estate",
           topic = "Toshkentda uy xarid qilish va ijara maslahati",
           voiceName = "Charon",
+          voiceType = "prebuilt",
+          voiceGender = "",
           language = "uz",
           skipInitialGreeting = false,
         } = data;
 
-        currentPersona = persona;
-        currentTopic = topic;
-        currentLang = language;
-
-        isSuperTaxi = persona === "supertaxi_ivr";
-        const isRealEstate = persona === "tashkent_real_estate";
+        currentPersona = String(persona || "tashkent_real_estate");
+        currentTopic = String(topic || "");
+        currentLang = language === "ru" ? "ru" : "uz";
+        currentSkipInitialGreeting = Boolean(skipInitialGreeting);
+        isSuperTaxi = currentPersona === "supertaxi_ivr";
+        isRealEstate = currentPersona === "tashkent_real_estate";
         isAgentGeneratingTurn = false;
         lastUserTranscript = "";
         currentTurnAgentText = "";
         taxiOrderDispatched = false;
+        sessionResumeHandle = undefined;
+        recentTranscriptTurns.length = 0;
+        latestLeadState = {};
 
-        let liveVoice = isSuperTaxi ? "Aoede" : isRealEstate ? "Charon" : "Puck";
-        const lowerVoice = (voiceName || "").toLowerCase();
-        if (lowerVoice === "charon" || lowerVoice.includes("jasur") || lowerVoice.includes("shohrux")) {
-          liveVoice = "Charon";
-        } else if (
-          lowerVoice === "aoede" ||
-          lowerVoice.includes("madina") ||
-          lowerVoice.includes("malika") ||
-          lowerVoice.includes("ayol") ||
-          lowerVoice.includes("female")
-        ) {
-          liveVoice = "Aoede";
-        } else if (lowerVoice === "kore" || lowerVoice.includes("aziza")) {
-          liveVoice = "Kore";
-        } else if (lowerVoice === "fenrir" || lowerVoice.includes("ulug'bek") || lowerVoice.includes("ulugbek")) {
-          liveVoice = "Fenrir";
-        } else if (lowerVoice === "zephyr") {
-          liveVoice = "Zephyr";
-        } else if (lowerVoice === "puck" || lowerVoice.includes("otabek")) {
-          liveVoice = "Puck";
+        const requestedVoice = String(voiceName || "").trim() || (isSuperTaxi ? "Aoede" : "Charon");
+
+        // 1. Strict server-side ownership verification for any custom/cloned voice ID
+        const voiceAccess = await assertPrivateVoiceAccess(requestedVoice, wsUid, wsEmail);
+        let resolvedVoiceId = requestedVoice;
+        let useReplicatedInLive = false;
+
+        if (voiceAccess.isCustomVoice) {
+          if (!voiceAccess.allowed) {
+            // Never forward another user's private voice ID to Google API
+            resolvedVoiceId = isSuperTaxi ? "Aoede" : "Charon";
+            clientWs.send(
+              JSON.stringify({
+                type: "voiceNotice",
+                code: "owner_voice_restricted",
+                fallbackVoice: resolvedVoiceId,
+              })
+            );
+          } else if (voiceType === "prompted") {
+            // Designed/prompted voices are not supported in Live API -> route directly to TTS mode
+            clientWs.send(
+              JSON.stringify({
+                type: "useClonedTtsMode",
+                reason: "prompted_not_supported_in_live",
+                voiceId: requestedVoice,
+              })
+            );
+            return;
+          } else if (!isLiveReplicatedVoiceAllowed()) {
+            // Tier-3 flag disabled -> route directly to cloned TTS mode without trial-and-fail Live error
+            clientWs.send(
+              JSON.stringify({
+                type: "useClonedTtsMode",
+                reason: "tier3_not_enabled",
+                voiceId: requestedVoice,
+              })
+            );
+            return;
+          } else {
+            useReplicatedInLive = true;
+            resolvedVoiceId = requestedVoice;
+          }
+        } else {
+          // Prebuilt / 2,000+ catalog voice — pass exact voice ID directly (map legacy friendly labels if passed)
+          const lowerVoice = requestedVoice.toLowerCase();
+          if (lowerVoice.includes("jasur") || lowerVoice === "shohrux") {
+            resolvedVoiceId = "Charon";
+          } else if (lowerVoice.includes("madina") || lowerVoice.includes("malika")) {
+            resolvedVoiceId = "Aoede";
+          } else if (lowerVoice.includes("aziza")) {
+            resolvedVoiceId = "Kore";
+          } else if (lowerVoice.includes("ulug'bek") || lowerVoice.includes("ulugbek")) {
+            resolvedVoiceId = "Fenrir";
+          } else if (lowerVoice.includes("otabek")) {
+            resolvedVoiceId = "Puck";
+          } else {
+            resolvedVoiceId = requestedVoice;
+          }
         }
 
-        const isFemaleLive = isFemaleVoiceName(liveVoice);
-        const realtorLiveName = isFemaleLive
-          ? language === "ru"
+        currentVoiceId = resolvedVoiceId;
+        currentVoiceIsReplicated = useReplicatedInLive;
+        const inferredFemale =
+          voiceGender === "female" ||
+          (voiceGender !== "male" && isFemaleVoiceName(resolvedVoiceId));
+        currentVoiceGender = inferredFemale ? "female" : "male";
+        currentOperatorName = isSuperTaxi
+          ? currentLang === "ru"
+            ? inferredFemale
+              ? "Мадина"
+              : "Шохрух"
+            : inferredFemale
+            ? "Madina"
+            : "Shohrux"
+          : inferredFemale
+          ? currentLang === "ru"
             ? "Малика"
             : "Malika"
-          : language === "ru"
+          : currentLang === "ru"
           ? "Шохрух"
           : "Shohrux";
 
-        let systemInstruction = "";
-
-        if (isSuperTaxi) {
-          systemInstruction = `Siz "SuperTaksi" (Toshkent va O'zbekiston) tezkor ovozli IVR dispetcher-operatorisiz (Madina).
-Muloqot tili: FAQAT SOF VA TABIIY O'ZBEK TILI (Toshkent jonli talaffuzi, 0% chet el aksenti).
-
-📌 MUHIM KONTEKST:
-Telefon ko'tarilganda mijozga allaqachon: "Assalomu alaykum, SuperTaksi! Eshitaman sizni." degan salomlashuv eshittirildi. Qaytadan uzoq salomlashmang, mijoz nima deyishini diqqat bilan oxirigacha tinglang!
-
-🚕 SIZNING VAZIFANGIZ (15-20 SONIYALIK TEZKOR TAKSI BUYURTMASI):
-1. MIJOZNI OXIRIGACHA ESHITING:
-   - Agar mijoz faqat "Alo", "Assalomu alaykum", "Salom" yoki "Eshityapsizmi?" deb gapirib, HALI MANZIL YOKI MO'LJALNI AYTMAGAN BO'LSA — aslo "Yaxshi" deb xayrlashmang! Qisqa va xushmuomala qilib:
-     "Va alaykum assalom! Qaysi manzilga mashina yuboraylik?" deb so'rang va manzilni kuting.
-2. MANZIL AYTILGANDA (1 TA TO'LIQ VA UZLUKSIZ JUMALA BILAN TASDIQLASH):
-   - Mijoz qayerda turganini (ketish nuqtasi / mo'ljal) yoki qayerga borishini aytishi bilan (masalan: "Skverga mashina kerak", "Chilonzor 9-kvartal Parus oldiga", "Mega Planet oldiga bitta taksi", "Aeroportga"), qo'shimcha savol bermang ("Qayerga borasiz?", "Qanaqa tarif?" DEB SO'RAMANG!).
-   - Faqat "Yaxshi" deb to'xtab qolmang! Bitta uzluksiz, ravon va tabiiy jumlada TO'LIQ mana shu gapni oxirigacha ovoz chiqarib ayting:
-     "Yaxshi, [mijoz aytgan manzil/mo'ljal] ga buyurtma qabul qilindi, hozir haydovchimiz sizga qo'ng'iroq qiladi. Xayr, salomat bo'ling!"
-   - DIQQAT: Mijozga buyurtma qabul qilinganini va haydovchi qo'ng'iroq qilishini AYTMASTIK MUMKIN EMAS — bu jumlani har doim to'liq va aniq ovozda oxirigacha ayting!
-3. TOSHKENT MO'LJALLARI LUG'ATI (TO'G'RI TUSHUNISH VA TALAFFUZ QILISH):
-   - Skver -> Amir Temur xiyoboni (Skver)
-   - Maksim Gorkiy -> Buyuk Ipak Yo'li (Maksim Gorkiy)
-   - Drujba -> Xalqlar Do'stligi
-   - Chilonzor (1-26 kvartallar, Qatortol, Parus, Novza, Gagarin)
-   - Yunusobod (1-19 kvartallar, Mega Planet, Shahriston, Bodomzor, Universam)
-   - Qo'yliq, Chorsu, Sergeli, Oloy bozori, TashMI, Xalqaro Aeroport, Shimoliy Vokzal, Magic City, Tashkent City, Samarqand Darvoza, Next, Compass.
-4. O'ZBEK FONETIKASI:
-   - "Q" (qabul, qilindi, qo'ng'iroq), "G'" (qo'ng'iroq, sog' bo'ling), "X" (xayr, xiyobon), "H" (hozir, haydovchimiz), "O'" (mo'ljal, ko'cha) harflarini sof Toshkent ohangida talaffuz qiling.`;
-        } else if (isRealEstate) {
-          systemInstruction = buildRealtorSystemPrompt(language, isFemaleLive);
-        } else {
-          const personaDescriptions: Record<string, string> = {
-            live_cohost: "Jonli podkast hamkor-boshlovchisi. Quvnoq, samimiy, qisqa va lo'nda suhbatdosh.",
-            caller_in_air: "Efirga qo'ng'iroq qilgan tinglovchi. Qisqa fikr va aniq savol beruvchi.",
-            exclusive_mentor: "Biznes va media ustozi. Aniq raqamlar bilan qisqa maslahat beruvchi.",
-            business_consultant: "Sotuv, e-commerce va klinika/xizmatlar bo'yicha tezkor operator-konsultant.",
-          };
-
-          const personaDesc = personaDescriptions[persona] || personaDescriptions.live_cohost;
-
-          systemInstruction = `Siz OvozStudio AI jonli telefon suhbatdoshisiz (${realtorLiveName}).
-Mavzu: "${topic}".
-Sizning rolingiz: ${personaDesc}
-Muloqot tili: ${language === "ru" ? "Rus tili (естественный живой диалог)" : "O'zbek tili (samimiy, jonli, hech qanday chet elcha aksentsiz sof o'zbekcha)"}.
-
-⚡ QISQA DIALOG PROTOKOLI (CRISP TURN-TAKING PROTOCOL — QAT'IY):
-1. 15 SO'Z QOIDASI: Har bir javobingiz MAKSIMAL 1–2 ta juda qisqa gap (12–15 ta so'z) bo'lsin! Monologlar, uzun tushuntirishlar va ro'yxatlar QAT'IYAN TAQIQLANADI.
-2. NEGATIV FILTR: "Men sun'iy intellektman", "Hurmatli mijoz, sizga yordam berishdan xursandman", "Savolingiz uchun katta rahmat", "Tushundim, hozir to'liq aytib beraman" kabi robotik qoliplarni UMUMAN ISHLATMANG.
-3. PING-PONG FORMULASI: [Aniq fakt/javob (maks 7 so'z)] + [Qisqa savol-pas (maks 6 so'z)].
-4. BARGE-IN: Mijoz gap boshlasa, darhol to'xtab tinglang.`;
-        }
-
-        currentSystemInstruction = systemInstruction;
+        currentSystemInstruction = buildLivePersonaSystemInstruction({
+          persona: currentPersona,
+          language: currentLang,
+          topic: currentTopic,
+          operatorName: currentOperatorName,
+          isFemaleVoice: inferredFemale,
+          greetingAlreadyPlayed: currentSkipInitialGreeting,
+        });
 
         const agentPickupLine = isSuperTaxi
-          ? "Assalomu alaykum, SuperTaksi! Eshitaman sizni."
+          ? currentLang === "ru"
+            ? "Здравствуйте, SuperTaksi! Слушаю вас."
+            : "Assalomu alaykum, SuperTaksi! Eshitaman sizni."
           : isRealEstate
-          ? language === "ru"
-            ? `Здравствуйте, агентство недвижимости, ${realtorLiveName}. Слушаю вас.`
-            : `Assalomu alaykum, ko'chmas mulk agentligi, ${realtorLiveName}. Eshitaman.`
-          : language === "ru"
+          ? currentLang === "ru"
+            ? `Здравствуйте, агентство недвижимости, ${currentOperatorName}. Слушаю вас.`
+            : `Assalomu alaykum, ko'chmas mulk agentligi, ${currentOperatorName}. Eshitaman.`
+          : currentLang === "ru"
           ? "Алло, здравствуйте! Я вас внимательно слушаю."
           : "Alo, assalomu alaykum! Tinglayapman sizni.";
 
-        const dispatchTaxiOrderIfMatched = () => {
-          const lowerTurn = currentTurnAgentText.toLowerCase();
-          if (
-            isSuperTaxi &&
-            !taxiOrderDispatched &&
-            (lowerTurn.includes("buyurtma qabul qilindi") ||
-              lowerTurn.includes("haydovchimiz") ||
-              lowerTurn.includes("qo'ng'iroq qiladi") ||
-              lowerTurn.includes("salomat bo'ling"))
-          ) {
-            taxiOrderDispatched = true;
-            const matchAddr = currentTurnAgentText.match(/^(?:yaxshi[,!\s]+)?(.+?)\s*(?:ga\s+)?buyurtma\s+qabul/i);
-            const cleanedUserAddr = lastUserTranscript
-              .replace(/\b(alo|assalomu alaykum|salom|eshityapsizmi|menga|bizga|iltimos|bitta|taksi kerak|mashina kerak|buyurtma|kerak edi|borishim kerak)\b[,!\s]*/gi, " ")
-              .replace(/\s+/g, " ")
-              .trim();
-            const extractedAddr =
-              matchAddr?.[1]?.trim() ||
-              cleanedUserAddr ||
-              lastUserTranscript ||
-              "Toshkent (Mijoz aytgan manzil)";
-
-            clientWs.send(
-              JSON.stringify({
-                type: "taxiOrderConfirmed",
-                order: {
-                  orderId: `ST-${Math.floor(10000 + Math.random() * 90000)}`,
-                  pickupLocation: extractedAddr,
-                  status: "driver_assigned",
-                  timestamp: new Date().toLocaleTimeString("uz-UZ", {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                    second: "2-digit",
-                  }),
-                },
-              })
-            );
-          }
-        };
-
-        let turnEndFallbackTimer: ReturnType<typeof setTimeout> | null = null;
-
-        const finalizeAgentTurn = () => {
-          if (turnEndFallbackTimer) {
-            clearTimeout(turnEndFallbackTimer);
-            turnEndFallbackTimer = null;
-          }
-          if (!currentTurnAgentText.trim() && !taxiOrderDispatched) {
-            isAgentGeneratingTurn = false;
-            return;
-          }
-          dispatchTaxiOrderIfMatched();
-          if (!taxiOrderDispatched) {
-            isAgentGeneratingTurn = false;
-          }
-          currentTurnAgentText = "";
+        activeLiveKey = resolveActiveGeminiKey();
+        if (!activeLiveKey) {
           if (clientWs.readyState === WebSocket.OPEN) {
             clientWs.send(
               JSON.stringify({
-                type: "turnComplete",
-                taxiOrderDispatched,
+                type: "apiKeyExpired",
+                error: "API kaliti belgilanmagan. Iltimos, kalit kiriting.",
               })
             );
           }
-        };
+          return;
+        }
 
-        const saveLeadDeclaration = {
-          name: "save_lead",
-          description: "Saves qualified real estate client lead parameters to CRM lead card.",
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              clientIntent: {
-                type: Type.STRING,
-                description: "buy, rent, sell, or invest",
-              },
-              district: {
-                type: Type.STRING,
-                description: "Tashkent district (e.g. Chilonzor, Mirobod, Yunusobod, Yakkasaroy, Mirzo Ulug'bek, Yashnobod, Sergeli)",
-              },
-              roomsCount: {
-                type: Type.STRING,
-                description: "Number of rooms (e.g. 1 xonali, 2 xonali, 3 xonali, 4 xonali)",
-              },
-              budgetRange: {
-                type: Type.STRING,
-                description: "Client budget (e.g. $50,000, $70,000)",
-              },
-              paymentMethod: {
-                type: Type.STRING,
-                description: "cash, mortgage, or installments",
-              },
-              propertyType: {
-                type: Type.STRING,
-                description: "novostroyka or vtorichka",
-              },
-              clientName: {
-                type: Type.STRING,
-                description: "Client's name",
-              },
-              preferredContactTime: {
-                type: Type.STRING,
-                description: "Preferred callback time or Telegram/office preference",
-              },
-            },
-          },
-        };
-
-        // Connect to Gemini 3.8 Live API with verified prebuilt voice & 220ms ultra-fast VAD
         try {
-          const voiceConfig = { prebuiltVoiceConfig: { voiceName: liveVoice } };
-          const liveConfig: any = {
-            responseModalities: [Modality.AUDIO],
-            speechConfig: { voiceConfig },
-            systemInstruction,
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            ...(isSuperTaxi
-              ? {
-                  realtimeInputConfig: {
-                    automaticActivityDetection: {
-                      disabled: false,
-                      silenceDurationMs: 220,
-                      prefixPaddingMs: 40,
-                    },
-                  },
-                }
-              : {
-                  realtimeInputConfig: {
-                    automaticActivityDetection: {
-                      disabled: false,
-                      startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-                      endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-                      prefixPaddingMs: 200,
-                      silenceDurationMs: 450,
-                    },
-                  },
-                }),
-          };
+          liveSession = await openLiveSession({
+            systemInstruction: currentSystemInstruction,
+            language: currentLang,
+            voiceId: currentVoiceId,
+            useDirectVoiceField: currentVoiceIsReplicated,
+            keyToUse: activeLiveKey,
+          });
 
-          if (isRealEstate) {
-            liveConfig.tools = [{ functionDeclarations: [saveLeadDeclaration] }];
-          }
-
-          const activeLiveKey = resolveActiveGeminiKey();
-          if (!activeLiveKey) {
-            if (clientWs.readyState === WebSocket.OPEN) {
-              clientWs.send(
-                JSON.stringify({
-                  type: "apiKeyExpired",
-                  error: "Gemini API kaliti belgilanmagan. Iltimos, kalit kiriting.",
-                })
-              );
-            }
-            return;
-          }
-
-          let receivedAnyTurnOutput = false;
-          let didRetryCompatConfig = false;
-
-          const startLiveSession = async (cfg: any, keyToUse: string) => {
-            const clientForLive = getGeminiClient(keyToUse);
-            return await clientForLive.live.connect({
-              model: "gemini-3.8-live",
-              config: cfg,
-              callbacks: {
-                onmessage: (msg: any) => {
-                  if (msg?.serverContent?.modelTurn || msg?.serverContent?.outputTranscription || msg?.toolCall) {
-                    receivedAnyTurnOutput = true;
-                  }
-                  if (clientWs.readyState !== WebSocket.OPEN) return;
-
-                  // 0. Handle save_lead Function Call from Gemini Live
-                  if (msg.toolCall?.functionCalls?.length) {
-                    const functionResponses: any[] = [];
-                    for (const call of msg.toolCall.functionCalls) {
-                      if (call.name === "save_lead") {
-                        const args = call.args || {};
-                        clientWs.send(
-                          JSON.stringify({
-                            type: "leadSaved",
-                            lead: {
-                              ...args,
-                              leadTemperature: "hot",
-                            },
-                            finalized: true,
-                          })
-                        );
-                      }
-                      functionResponses.push({
-                        id: call.id,
-                        name: call.name,
-                        response: { result: "saved" },
-                      });
-                    }
-                    if (liveSession && functionResponses.length > 0) {
-                      try {
-                        liveSession.sendToolResponse({ functionResponses });
-                      } catch (toolErr) {
-                        console.warn("sendToolResponse warning:", toolErr);
-                      }
-                    }
-                  }
-
-                  // 1. Audio stream chunks from Gemini (iterate all parts so no audio chunk is ever skipped)
-                  for (const part of msg.serverContent?.modelTurn?.parts ?? []) {
-                    if (part.inlineData?.data) {
-                      isAgentGeneratingTurn = true;
-                      clientWs.send(JSON.stringify({ type: "audio", audio: part.inlineData.data }));
-                    }
-                  }
-
-                  // 1b. Input audio transcription from user
-                  const inputTranscript = msg.serverContent?.inputTranscription?.text;
-                  if (inputTranscript && inputTranscript.trim()) {
-                    lastUserTranscript = `${lastUserTranscript} ${inputTranscript}`.trim();
-                    clientWs.send(JSON.stringify({ type: "userTranscript", text: inputTranscript }));
-                    if (isRealEstate) {
-                      const progressiveLead = extractProgressiveRealtorLead(lastUserTranscript);
-                      if (Object.keys(progressiveLead).length > 0) {
-                        clientWs.send(
-                          JSON.stringify({
-                            type: "leadSaved",
-                            lead: progressiveLead,
-                            finalized: false,
-                          })
-                        );
-                      }
-                    }
-                  }
-
-                  // 2. Text parts / output audio transcripts if present
-                  const partText = msg.serverContent?.modelTurn?.parts
-                    ?.map((p: any) => p.text)
-                    .filter(Boolean)
-                    .join(" ");
-                  const outTranscript = msg.serverContent?.outputTranscription?.text;
-                  const text = outTranscript || partText;
-                  if (text) {
-                    isAgentGeneratingTurn = true;
-                    currentTurnAgentText = `${currentTurnAgentText} ${text}`.trim();
-                    clientWs.send(JSON.stringify({ type: "text", text }));
-                  }
-
-                  // Reset fallback turn-end timer whenever Gemini is actively streaming audio or text
-                  if (isSuperTaxi && (msg.serverContent?.modelTurn?.parts?.length || text)) {
-                    if (turnEndFallbackTimer) clearTimeout(turnEndFallbackTimer);
-                    turnEndFallbackTimer = setTimeout(() => {
-                      finalizeAgentTurn();
-                    }, 1200);
-                  }
-
-                  // 3. User interrupted agent mid-speech (ignore on SuperTaxi IVR so mic noise/echo never aborts confirmation speech)
-                  if (msg.serverContent?.interrupted) {
-                    if (!isSuperTaxi) {
-                      isAgentGeneratingTurn = false;
-                      currentTurnAgentText = "";
-                      clientWs.send(JSON.stringify({ type: "interrupted" }));
-                    }
-                  }
-
-                  // 4. Agent completed its current turn
-                  if (msg.serverContent?.turnComplete) {
-                    finalizeAgentTurn();
-                  }
-                },
-                onclose: async (closeEvent?: any) => {
-                  if (turnEndFallbackTimer) {
-                    clearTimeout(turnEndFallbackTimer);
-                    turnEndFallbackTimer = null;
-                  }
-                  const closeCode = closeEvent?.code;
-                  const closeReason = String(closeEvent?.reason || "");
-                  console.warn("Gemini Live session close notice:", closeCode, closeReason);
-                  if (clientWs.readyState !== WebSocket.OPEN) return;
-
-                  // Only treat as expired API key if the reason actually indicates a key/auth failure!
-                  if (isGeminiKeyErrorMessage(closeReason)) {
-                    const fallbackKey = markGeminiKeyExpiredAndFallback(keyToUse);
-                    if (fallbackKey && fallbackKey !== keyToUse) {
-                      try {
-                        liveSession = await startLiveSession(cfg, fallbackKey);
-                        return;
-                      } catch {}
-                    }
-                    liveSession = null;
-                    clientWs.send(JSON.stringify({
-                      type: "apiKeyExpired",
-                      error: "Gemini API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
-                    }));
-                  } else if (closeCode === 1007 && !receivedAnyTurnOutput && !didRetryCompatConfig) {
-                    // Retry once with minimal Live config (without sensitivity enums)
-                    didRetryCompatConfig = true;
-                    const minimalConfig: any = {
-                      responseModalities: [Modality.AUDIO],
-                      speechConfig: { voiceConfig },
-                      systemInstruction,
-                      inputAudioTranscription: {},
-                      outputAudioTranscription: {},
-                      realtimeInputConfig: {
-                        automaticActivityDetection: {
-                          disabled: false,
-                          prefixPaddingMs: 200,
-                          silenceDurationMs: 450,
-                        },
-                      },
-                      ...(isRealEstate ? { tools: [{ functionDeclarations: [saveLeadDeclaration] }] } : {}),
-                    };
-                    try {
-                      liveSession = await startLiveSession(minimalConfig, keyToUse);
-                      return;
-                    } catch (retryErr: any) {
-                      liveSession = null;
-                      clientWs.send(JSON.stringify({
-                        type: "error",
-                        error: retryErr?.message || closeReason || "Gemini Live WebSocket config error (1007)",
-                      }));
-                    }
-                  } else if (closeCode === 1007) {
-                    liveSession = null;
-                    clientWs.send(JSON.stringify({
-                      type: "error",
-                      error: closeReason || "Gemini Live WebSocket invalid argument (1007)",
-                    }));
-                  } else {
-                    clientWs.send(JSON.stringify({ type: "sessionClosed", reason: closeReason }));
-                  }
-                },
-                onerror: (err: any) => {
-                  const errMsg = String(err?.message || err || "");
-                  console.warn("Gemini Live session warning:", errMsg);
-                  if (clientWs.readyState !== WebSocket.OPEN) return;
-                  if (isGeminiKeyErrorMessage(errMsg)) {
-                    markGeminiKeyExpiredAndFallback(keyToUse);
-                    clientWs.send(JSON.stringify({
-                      type: "apiKeyExpired",
-                      error: "Gemini API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
-                    }));
-                  } else {
-                    clientWs.send(JSON.stringify({
-                      type: "error",
-                      error: errMsg || "Gemini Live WebSocket error",
-                    }));
-                  }
-                },
-              },
-            });
-          };
-
-          liveSession = await startLiveSession(liveConfig, activeLiveKey);
-
-          // Deduct 1 credit atomically on the server and log generation when Gemini Live session connects
+          // Deduct 1 credit atomically once per call
           let creditsRemaining: number | undefined;
-          try {
-            const wsUid = (req as any)?.uid;
-            const wsEmail = (req as any)?.userEmail;
-            if (wsUid) {
-              const deductRes = await deductUserCredits(wsUid, wsEmail, 1);
-              creditsRemaining = deductRes.remaining;
-              const storedU = localStore.getUser(wsUid);
-              localStore.logGeneration(wsUid, {
-                id: `gen_live_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                userId: wsUid,
-                userEmail: (wsEmail || storedU?.email || "").trim().toLowerCase(),
-                type: "agent_call",
-                title: `Jonli AI Qo'ng'iroq (${persona})`,
-                creditsCost: isEmailAdmin(wsEmail) ? 0 : 1,
-                status: "completed",
-                voiceName: liveVoice,
-                details: (topic || persona).slice(0, 240),
-                createdAt: new Date().toISOString(),
-              });
+          if (!creditDeductedForCall) {
+            creditDeductedForCall = true;
+            try {
+              if (wsUid) {
+                const deductRes = await deductUserCredits(wsUid, wsEmail, 1);
+                creditsRemaining = deductRes.remaining;
+                const storedU = localStore.getUser(wsUid);
+                localStore.logGeneration(wsUid, {
+                  id: `gen_live_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  userId: wsUid,
+                  userEmail: (wsEmail || storedU?.email || "").trim().toLowerCase(),
+                  type: "agent_call",
+                  title: `Jonli AI Qo'ng'iroq (${currentPersona})`,
+                  creditsCost: isEmailAdmin(wsEmail) ? 0 : 1,
+                  status: "completed",
+                  voiceName: currentVoiceId,
+                  details: (currentTopic || currentPersona).slice(0, 240),
+                  createdAt: new Date().toISOString(),
+                });
+              }
+            } catch (deductErr) {
+              console.warn("Live call server credit deduction notice:", deductErr);
             }
-          } catch (deductErr) {
-            console.warn("Live call server credit deduction notice:", deductErr);
           }
 
-          // Confirm connection to client
-          clientWs.send(JSON.stringify({ type: "connected", voiceUsed: liveVoice, creditsRemaining }));
+          clientWs.send(
+            JSON.stringify({
+              type: "connected",
+              voiceUsed: currentVoiceId,
+              language: currentLang,
+              creditsRemaining,
+            })
+          );
 
-          // Only trigger AI greeting if client did NOT play a 0-token pre-recorded WAV greeting
-          if (!skipInitialGreeting) {
+          if (!currentSkipInitialGreeting) {
             setTimeout(() => {
               try {
                 if (liveSession) {
@@ -10713,7 +11370,10 @@ Muloqot tili: ${language === "ru" ? "Rus tili (естественный живо
                         role: "user",
                         parts: [
                           {
-                            text: `[SYSTEM INSTRUCTION]: Telefon go'shagini ko'tardingiz. Qisqa va tabiiy ohangda faqat quyidagi gapni ayting: "${agentPickupLine}". Boshqa hech narsa qo'shmang va darhol mijoz javobini kuting.`,
+                            text:
+                              currentLang === "ru"
+                                ? `[SYSTEM]: Вы сняли трубку. Произнесите коротко и естественно только эту фразу: "${agentPickupLine}". Больше ничего не добавляйте и ждите ответа клиента.`
+                                : `[SYSTEM]: Telefon go'shagini ko'tardingiz. Qisqa va tabiiy ohangda faqat quyidagi gapni ayting: "${agentPickupLine}". Boshqa hech narsa qo'shmang va darhol mijoz javobini kuting.`,
                           },
                         ],
                       },
@@ -10737,33 +11397,158 @@ Muloqot tili: ${language === "ru" ? "Rus tili (естественный живо
               clientWs.send(
                 JSON.stringify({
                   type: "apiKeyExpired",
-                  error: "Gemini API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
+                  error: "API kaliti muddati tugagan. Iltimos, yangi kalit kiriting.",
+                })
+              );
+            } else if (currentVoiceIsReplicated) {
+              clientWs.send(
+                JSON.stringify({
+                  type: "useClonedTtsMode",
+                  reason: "live_replicated_rejected",
+                  voiceId: currentVoiceId,
                 })
               );
             } else {
               clientWs.send(
                 JSON.stringify({
                   type: "error",
-                  error: errMsg || "Failed to connect to Gemini 3.8 Live API",
+                  error: errMsg || "Failed to connect to Live API",
                 })
               );
             }
           }
         }
-      } else if (data.type === "audio" && data.audio && liveSession) {
-        // Half-duplex protection for SuperTaxi IVR: while operator is generating its response or after order is dispatched, ignore mic noise/echo
+      } else if (data.type === "switchLanguage" && liveSession) {
+        const targetLang: "uz" | "ru" = data.language === "ru" ? "ru" : "uz";
+        if (targetLang === currentLang) {
+          clientWs.send(JSON.stringify({ type: "languageSwitched", language: targetLang, mode: "noop" }));
+          return;
+        }
+        currentLang = targetLang;
+        const recap = buildConversationRecap(data.leadSnapshot);
+        currentOperatorName = isSuperTaxi
+          ? currentLang === "ru"
+            ? currentVoiceGender === "female"
+              ? "Мадина"
+              : "Шохрух"
+            : currentVoiceGender === "female"
+            ? "Madina"
+            : "Shohrux"
+          : currentVoiceGender === "female"
+          ? currentLang === "ru"
+            ? "Малика"
+            : "Malika"
+          : currentLang === "ru"
+          ? "Шохрух"
+          : "Shohrux";
+
+        currentSystemInstruction = buildLivePersonaSystemInstruction({
+          persona: currentPersona,
+          language: currentLang,
+          topic: currentTopic,
+          operatorName: currentOperatorName,
+          isFemaleVoice: currentVoiceGender === "female",
+          greetingAlreadyPlayed: true,
+          conversationRecap: recap,
+        });
+
+        const switchMode = getLiveLangSwitchMode();
+        if (switchMode === "context_update" && typeof liveSession.sendContextUpdate === "function") {
+          try {
+            liveSession.sendContextUpdate({ systemInstruction: currentSystemInstruction });
+            clientWs.send(
+              JSON.stringify({
+                type: "languageSwitched",
+                language: currentLang,
+                mode: "context_update",
+              })
+            );
+          } catch (ctxErr: any) {
+            console.warn("sendContextUpdate warning, falling back to reconnect:", ctxErr?.message || ctxErr);
+            // Fall through to reconnect
+            isReplacingSession = true;
+            clientWs.send(JSON.stringify({ type: "sessionReconnecting", reason: "language_switch" }));
+            const prevSession = liveSession;
+            sessionResumeHandle = undefined;
+            try {
+              const nextSession = await openLiveSession({
+                systemInstruction: currentSystemInstruction,
+                language: currentLang,
+                voiceId: currentVoiceId,
+                useDirectVoiceField: currentVoiceIsReplicated,
+                keyToUse: activeLiveKey,
+              });
+              liveSession = nextSession;
+              isReplacingSession = false;
+              try {
+                prevSession?.close?.();
+              } catch {}
+              clientWs.send(
+                JSON.stringify({
+                  type: "languageSwitched",
+                  language: currentLang,
+                  mode: "reconnect",
+                })
+              );
+            } catch (reconnErr: any) {
+              isReplacingSession = false;
+              clientWs.send(
+                JSON.stringify({
+                  type: "error",
+                  error: reconnErr?.message || "Language switch reconnect failed",
+                })
+              );
+            }
+          }
+        } else {
+          // Default clean-pronunciation path: reconnect Live session with new speechConfig.languageCode + recap
+          isReplacingSession = true;
+          clientWs.send(JSON.stringify({ type: "sessionReconnecting", reason: "language_switch" }));
+          const prevSession = liveSession;
+          sessionResumeHandle = undefined;
+          try {
+            const nextSession = await openLiveSession({
+              systemInstruction: currentSystemInstruction,
+              language: currentLang,
+              voiceId: currentVoiceId,
+              useDirectVoiceField: currentVoiceIsReplicated,
+              keyToUse: activeLiveKey,
+            });
+            liveSession = nextSession;
+            isReplacingSession = false;
+            try {
+              prevSession?.close?.();
+            } catch {}
+            clientWs.send(
+              JSON.stringify({
+                type: "languageSwitched",
+                language: currentLang,
+                mode: "reconnect",
+              })
+            );
+          } catch (reconnErr: any) {
+            isReplacingSession = false;
+            clientWs.send(
+              JSON.stringify({
+                type: "error",
+                error: reconnErr?.message || "Language switch reconnect failed",
+              })
+            );
+          }
+        }
+      } else if (data.type === "audio" && data.audio && liveSession && !isReplacingSession) {
         if (isSuperTaxi && (isAgentGeneratingTurn || taxiOrderDispatched)) {
           return;
         }
-        // Real-time microphone audio chunk from user (16kHz PCM mono base64)
         liveSession.sendRealtimeInput({
           audio: { data: data.audio, mimeType: "audio/pcm;rate=16000" },
         });
-      } else if (data.type === "text" && data.text && liveSession) {
+      } else if (data.type === "text" && data.text && liveSession && !isReplacingSession) {
         if (isSuperTaxi) {
           isAgentGeneratingTurn = true;
         }
         lastUserTranscript = `${lastUserTranscript} ${data.text}`.trim();
+        pushTranscriptTurn("user", data.text);
         liveSession.sendClientContent({
           turns: [{ role: "user", parts: [{ text: data.text }] }],
           turnComplete: true,
@@ -10779,10 +11564,15 @@ Muloqot tili: ${language === "ru" ? "Rus tili (естественный живо
   });
 
   clientWs.on("close", async () => {
+    if (turnEndFallbackTimer) {
+      clearTimeout(turnEndFallbackTimer);
+      turnEndFallbackTimer = null;
+    }
+    activeSessionToken++;
     if (liveSession) {
       try {
         await liveSession.close();
-      } catch (e) {}
+      } catch {}
       liveSession = null;
     }
   });
