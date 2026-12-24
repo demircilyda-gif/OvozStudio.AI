@@ -426,7 +426,7 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                 </div>
                 <div className="p-2.5 rounded-xl bg-white border border-[rgba(22,21,17,0.08)]">
                   <span className="text-emerald-700 font-bold block">
-                    {effectiveLang === 'ru' ? '3. Заказ водителю' : '3. Haydovchiga uzatish'}
+                    {effectiveLang === 'ru' ? '3. Карточка заказа (демо)' : '3. Buyurtma kartasi (demo)'}
                   </span>
                   <span className="text-[#161511]">
                     {effectiveLang === 'ru'
@@ -576,7 +576,7 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                   <span className="text-[#0E7C86] font-bold">
                     {callDuration <= 4
                       ? '1-Bosqich: 0-Token WAV Salomlashuv'
-                      : taxiOrderCard?.status === 'driver_assigned'
+                      : taxiOrderCard?.status === 'accepted'
                       ? '3-Bosqich: Buyurtma tasdiqlandi (Auto-uzish)'
                       : '2-Bosqich: Manzil / Mo\'ljal tinglanmoqda'}
                   </span>
@@ -631,7 +631,7 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
 
               {/* Live Driver Dispatch Card Status */}
               <div className={`p-3.5 rounded-xl border transition-all ${
-                taxiOrderCard?.status === 'driver_assigned'
+                taxiOrderCard?.status === 'accepted'
                   ? 'bg-emerald-50/90 border-emerald-300 text-emerald-950'
                   : 'bg-[#F4F1EA]/60 border-[rgba(22,21,17,0.12)] text-[#161511]'
               }`}>
@@ -639,16 +639,16 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
                   <span className="font-bold flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5 text-[#0E7C86]" />
                     <span>
-                      {effectiveLang === 'ru' ? 'КАРТОЧКА ЗАКАЗА ВОДИТЕЛЮ:' : 'HAYDOVCHI BUYURTMA KARTASI:'}
+                      {effectiveLang === 'ru' ? 'КАРТОЧКА ЗАКАЗА:' : 'BUYURTMA KARTASI:'}
                     </span>
                   </span>
                   <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                    taxiOrderCard?.status === 'driver_assigned'
+                    taxiOrderCard?.status === 'accepted'
                       ? 'bg-emerald-600 text-white'
                       : 'bg-amber-500/20 text-[#8F5F08]'
                   }`}>
-                    {taxiOrderCard?.status === 'driver_assigned'
-                      ? effectiveLang === 'ru' ? '✓ ПЕРЕДАНО ВОДИТЕЛЮ' : '✓ HAYDOVCHIGA YUBORILDI'
+                    {taxiOrderCard?.status === 'accepted'
+                      ? effectiveLang === 'ru' ? '✓ ЗАКАЗ ПРИНЯТ (ДЕМО)' : '✓ BUYURTMA QABUL QILINDI (DEMO)'
                       : effectiveLang === 'ru' ? 'ОЖИДАНИЕ АДРЕСА...' : 'MANZIL KUTILMOQDA...'}
                   </span>
                 </div>
@@ -832,7 +832,15 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2.5 p-3.5 bg-emerald-50/80 border border-emerald-300 rounded-2xl">
                 <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-950 font-mono text-xs font-semibold shadow-2xs">
                   <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <span>🚕 SuperTaksi Buyurtmasi Haydovchiga Yuborildi!</span>
+                  <span>
+                    {taxiOrderCard?.status === 'accepted'
+                      ? effectiveLang === 'ru'
+                        ? '🚕 Заказ принят (демо)'
+                        : '🚕 Buyurtma qabul qilindi (demo)'
+                      : effectiveLang === 'ru'
+                      ? 'Звонок завершён без заказа'
+                      : "Qo'ng'iroq buyurtmasiz yakunlandi"}
+                  </span>
                 </div>
                 <div className="text-[11px] font-mono text-emerald-950 font-bold">
                   Qo'ng'iroq vaqti: {callDuration} soniya (Norma: 15–20s)
@@ -861,9 +869,10 @@ export const LiveCallCard: React.FC<LiveCallCardProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <span className="text-xs font-mono text-[#5D594E]">
-                  {effectiveLang === 'ru'
-                    ? '✓ Заказ зафиксирован (dispatch_taxi_order) и завершён'
-                    : '✓ Buyurtma tasdiqlandi (dispatch_taxi_order) va yakunlandi'}
+                  {taxiOrderCard?.status === 'accepted' &&
+                    (effectiveLang === 'ru'
+                      ? 'Демо: заказ не передаётся в службу такси'
+                      : 'Demo: buyurtma taksi xizmatiga yuborilmaydi')}
                 </span>
                 <button
                   type="button"

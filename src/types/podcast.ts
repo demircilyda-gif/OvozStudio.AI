@@ -210,7 +210,7 @@ export interface TaxiOrderCard {
   callDurationSec: number;
   estimatedCostUsd: string;
   estimatedCostUzs: string;
-  status: 'listening' | 'clarifying' | 'driver_assigned';
+  status: 'listening' | 'clarifying' | 'accepted';
   timestamp: string;
 }
 
