@@ -1,4 +1,4 @@
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, MediaResolution } from "@google/genai";
 import type { DubbingSegment, IngestJobState } from "../types.ts";
 
 export interface GeminiTranscriptResult {
@@ -23,7 +23,7 @@ export class GeminiYouTubeAdapter {
   ): Promise<GeminiTranscriptResult> {
     try {
       const prompt = `You are a professional video translator and dubbing director.
-Analyze this public YouTube video: ${youtubeUrl}
+Analyze the attached YouTube video.
 
 CRITICAL RULES:
 1. Does this video contain actual spoken human dialogue?
@@ -59,6 +59,9 @@ Return STRICT JSON:
           {
             role: "user",
             parts: [
+              // Gemini watches the video only when it is attached. A link in the
+              // prompt is plain text to it, and it makes the dialogue up.
+              { fileData: { fileUri: youtubeUrl } },
               {
                 text: prompt,
               },
@@ -67,6 +70,8 @@ Return STRICT JSON:
         ],
         config: {
           responseMimeType: "application/json",
+          // Speech is what matters here; frames cost most of the tokens.
+          mediaResolution: MediaResolution.MEDIA_RESOLUTION_LOW,
         },
       });
 

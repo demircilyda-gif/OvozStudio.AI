@@ -19,6 +19,7 @@ import {
 } from "@google/genai";
 import { YoutubeTranscript } from "youtube-transcript";
 import { assertSafeUrl, safeDownload, UnsafeUrlError } from "./server/safeFetch.ts";
+import { GeminiYouTubeAdapter } from "./server/services/mediaIngest/adapters/geminiYoutubeAdapter.ts";
 import { runMediaDubbingPipeline, getPipelineLogs } from "./server/services/mediaPipeline.ts";
 import { normalizeUzbekSpeech } from "./src/utils/uzbekNormalizer.ts";
 import {
@@ -5650,6 +5651,19 @@ ${JSON.stringify(untranslatedIndices.map((idx) => ({ index: idx, text: allTransl
         } catch {}
       }
 
+      if (isVideoFound && !transcriptItems?.length) {
+        // No subtitles: let Gemini listen to the video itself.
+        const heard = await new GeminiYouTubeAdapter().analyzeYouTubeVideo(
+          `https://www.youtube.com/watch?v=${videoId}`,
+          ai
+        );
+        if (!heard.success) console.warn("[Import YouTube]", heard.error);
+        transcriptItems = heard.segments.map((s) => ({
+          offset: s.start.split(":").reduce((sec, part) => sec * 60 + (Number(part) || 0), 0) * 1000,
+          text: s.originalText,
+        }));
+      }
+
       if (transcriptItems && transcriptItems.length > 0) {
         // Subtitles were successfully fetched!
         const rawSegments = transcriptItems.map((item: any) => ({
@@ -5685,13 +5699,12 @@ ${JSON.stringify(untranslatedIndices.map((idx) => ({ index: idx, text: allTransl
         if (currentChunk.trim()) {
           conversationChunks.push(currentChunk.trim());
         }
-      } else if (isVideoFound && videoTitle && videoTitle !== "YouTube Podkast Intervyusi") {
-        // Subtitles are disabled on YouTube, but video exists!
-        // Synthesize rich interview dialogue based on the real video topic
-        conversationChunks.push(
-          `YouTube video mavzusi: "${videoTitle}". Muallif/Kanal: "${authorName}". Ushbu video bo'yicha professional 2 kishilik intervyu, asosiy tezislar, qizg'in savol-javoblar va hayotiy tahlillar.`
-        );
-        estimatedMinutes = 15;
+      } else if (isVideoFound) {
+        // Never invent a dialogue from the title: the user asked for this video's words.
+        return res.status(422).json({
+          error: "Ushbu videoning subtitrlari yo'q va nutqini aniqlab bo'lmadi. Iltimos, matnni quyidagi maydonga qo'lda kiriting.",
+          message_ru: "У этого видео нет субтитров, и распознать речь не удалось. Вставьте текст вручную в поле ниже.",
+        });
       } else {
         // Video is unavailable, deleted or private on YouTube (like 404)
         return res.status(400).json({
