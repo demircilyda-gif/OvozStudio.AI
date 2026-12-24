@@ -3,6 +3,7 @@ import express from "express";
 import http from "http";
 import { WebSocketServer, WebSocket } from "ws";
 import dotenv from "dotenv";
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import Stripe from "stripe";
@@ -30,7 +31,7 @@ import { getFirestore } from "firebase-admin/firestore";
 import rateLimit from "express-rate-limit";
 import multer from "multer";
 import { localStore } from "./server/localStore.ts";
-import { isEmailAdmin, getAdminEmails } from "./server/authUtils.ts";
+import { isEmailAdmin, getAdminEmails, trustedEmail } from "./server/authUtils.ts";
 import { createReadinessProbe } from "./server/health.ts";
 import {
   parseAndTranslateVerbatimStoryboard,
@@ -1174,7 +1175,7 @@ export async function verifyRequestToken(token: string): Promise<{ uid: string; 
 
   try {
     const decoded = await getAuth().verifyIdToken(token);
-    return { uid: decoded.uid, email: decoded.email };
+    return { uid: decoded.uid, email: trustedEmail(decoded) };
   } catch (err) {
     const isLocalDevAuthEnabled =
       process.env.NODE_ENV !== "production" &&
@@ -7513,7 +7514,7 @@ const uploadDubbingVideoMiddleware = multer({
 
 const uploadedVideoSessions = new Map<
   string,
-  { filePath: string; originalName: string; mimeType: string; createdAt: number }
+  { filePath: string; originalName: string; mimeType: string; ownerUid: string; createdAt: number }
 >();
 
 export type DubbingJobStage =
@@ -7781,6 +7782,7 @@ app.post(
         filePath: file.path,
         originalName: file.originalname || "video.mp4",
         mimeType: file.mimetype || "video/mp4",
+        ownerUid: String(req.uid || ""),
         createdAt: Date.now(),
       });
 
@@ -7849,7 +7851,7 @@ app.post(
 app.get("/api/podcast/dubbing-job/:jobId", (req, res) => {
   const jobId = String(req.params.jobId || "").trim();
   const job = dubbingVideoJobs.get(jobId);
-  if (!job) {
+  if (!job || job.uid !== (req as any).uid) {
     return res.status(404).json({
       stage: "failed",
       progress: 0,
@@ -7909,7 +7911,7 @@ app.post("/api/podcast/mux-audio-chunk", optionalMuxChunkUpload, async (req, res
     const uploadId = String(body.uploadId || "").trim();
     const index = Number(body.index);
     const total = Number(body.total);
-    const ownerUid = String((req as any).user?.uid || "");
+    const ownerUid = String((req as any).uid || "");
 
     let chunkBuffer: Buffer | null = null;
     if ((req as any).file?.buffer && Buffer.isBuffer((req as any).file.buffer)) {
@@ -7955,7 +7957,7 @@ app.post("/api/podcast/mux-dubbed-video", optionalMuxAudioUpload, async (req, re
       duckingMode,
       backgroundMode = "smart_ducking",
     } = body;
-    const ownerUid = String((req as any).user?.uid || "");
+    const ownerUid = String((req as any).uid || "");
 
     let turns = body.turns || [];
     let speechIntervals = body.speechIntervals || [];
@@ -7975,7 +7977,8 @@ app.post("/api/podcast/mux-dubbed-video", optionalMuxAudioUpload, async (req, re
     }
 
     const resolvedSessionId = videoSessionId || fileId;
-    if (!resolvedSessionId || !uploadedVideoSessions.has(resolvedSessionId)) {
+    // A session of another user is reported as missing, so its existence is not disclosed.
+    if (!ownerUid || uploadedVideoSessions.get(resolvedSessionId)?.ownerUid !== ownerUid) {
       return res.status(400).json({
         error: "Видеофайл сессии не найден на сервере. Пожалуйста, выберите видео заново.",
       });
@@ -8032,7 +8035,8 @@ app.post("/api/podcast/mux-dubbed-video", optionalMuxAudioUpload, async (req, re
     fs.promises.unlink(session.filePath).catch(() => {});
     uploadedVideoSessions.delete(resolvedSessionId);
 
-    const downloadId = path.basename(outMp4Path);
+    // The browser opens this link without an Authorization header, so the id itself must be unguessable.
+    const downloadId = `dubmux_${crypto.randomBytes(24).toString("hex")}`;
     generatedDubbedVideos.set(downloadId, {
       filePath: outMp4Path,
       createdAt: Date.now(),
@@ -8109,9 +8113,8 @@ app.post("/api/podcast/suggest-longer-turn", requireAuth, async (req, res) => {
 app.get("/api/podcast/download-dubbed-video/:fileId", (req, res) => {
   try {
     const cleanId = path.basename(req.params.fileId || "");
-    const targetPath =
-      generatedDubbedVideos.get(cleanId)?.filePath || path.join("/tmp", cleanId);
-    if (!cleanId.startsWith("dubmux_") || !fs.existsSync(targetPath)) {
+    const targetPath = generatedDubbedVideos.get(cleanId)?.filePath;
+    if (!targetPath || !fs.existsSync(targetPath)) {
       return res.status(404).json({ error: "Готовый видеофайл не найден." });
     }
     res.setHeader("Content-Type", "video/mp4");
@@ -10224,6 +10227,7 @@ app.post(
       speed = 1.0,
       directorStyle = "",
       segments,
+      replicatedVoiceConfig,
     } = req.body || {};
     const cleanText = String(text || "").trim();
     if (
@@ -10238,6 +10242,8 @@ app.post(
         speed: Number(speed) || 1.0,
         directorStyle: typeof directorStyle === "string" ? directorStyle : undefined,
         segments: Array.isArray(segments) ? segments : undefined,
+        ownerUid: (req as any).uid,
+        replicatedVoiceConfig,
       })
     ) {
       return 0;
