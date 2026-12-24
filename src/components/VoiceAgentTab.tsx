@@ -1,5 +1,12 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { VoiceProfile, AgentPersonaType, RealEstateLeadCard, TaxiOrderCard } from '../types/podcast';
+import {
+  VoiceProfile,
+  AgentPersonaType,
+  RealEstateLeadCard,
+  TaxiOrderCard,
+  LiveCallLanguage,
+  LiveCatalogVoice,
+} from '../types/podcast';
 import { LiveCallCard } from './LiveCallCard';
 import { VoiceGallery3D } from './VoiceGallery3D';
 import {
@@ -40,6 +47,9 @@ import {
   Headphones,
   Briefcase,
   Navigation,
+  Search,
+  Globe,
+  Loader2,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { getVoicePreviewUrl } from '../data/voicePreviews';
@@ -213,44 +223,229 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
   lang,
 }) => {
   const { isAuthenticated, isAdmin, requireAuth, syncCredits, logGeneration } = useAuth();
+  const OWNER_DEFAULT_CLONE_ID = 'voice_17raj9ewke3g';
   const shokhrukhVoiceId =
     userClonedVoiceId && userClonedVoiceId !== 'user-replicated'
       ? userClonedVoiceId
-      : 'voice_17raj9ewke3g';
+      : OWNER_DEFAULT_CLONE_ID;
 
-  // Call Engine Mode: 'live' = Gemini 3.8 Live API WebSocket (~0.3s, 5 official voices), 'cloned' = Custom Cloned Voice via Gemini 3.8 Flash TTS
-  const [callMode, setCallMode] = useState<'live' | 'cloned'>('live');
   const [selectedPersona, setSelectedPersona] = useState<AgentPersonaType>('supertaxi_ivr');
   const [callTopic, setCallTopic] = useState<string>("Assalomu alaykum, Skverga mashina yuboring (Amir Temur xiyoboni)");
   const [agentVoiceId, setAgentVoiceId] = useState<string>('Aoede');
+  const [selectedCatalogVoice, setSelectedCatalogVoice] = useState<LiveCatalogVoice | null>(null);
 
-  // Replicated / Custom voices from user's library (plus default Shohrux cloned voice)
+  // Live Call Language (switchable before & during call)
+  const [activeCallLang, setActiveCallLang] = useState<LiveCallLanguage>(lang);
+  const activeCallLangRef = useRef<LiveCallLanguage>(lang);
+  useEffect(() => {
+    activeCallLangRef.current = activeCallLang;
+  }, [activeCallLang]);
+
+  const [isSwitchingLang, setIsSwitchingLang] = useState<boolean>(false);
+  const [isSessionReconnecting, setIsSessionReconnecting] = useState<boolean>(false);
+  const [interactionStatus, setInteractionStatus] = useState<'IDLE' | 'IN_PROGRESS'>('IDLE');
+
+  // 3-Tier Voice Selector State (Curated / 2000+ Catalog / Owner Clones)
+  const [voiceSectionTab, setVoiceSectionTab] = useState<'curated' | 'catalog' | 'cloned'>('curated');
+  const [catalogVoices, setCatalogVoices] = useState<LiveCatalogVoice[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(false);
+  const [catalogLoadingMore, setCatalogLoadingMore] = useState<boolean>(false);
+  const [catalogUnavailable, setCatalogUnavailable] = useState<boolean>(false);
+  const [catalogSearch, setCatalogSearch] = useState<string>('');
+  const [catalogGender, setCatalogGender] = useState<'' | 'male' | 'female'>('');
+  const [catalogLang, setCatalogLang] = useState<'' | 'uz' | 'ru' | 'en' | 'tr'>('');
+  const [catalogNextToken, setCatalogNextToken] = useState<string | undefined>(undefined);
+  const [tier3LiveClonedEnabled, setTier3LiveClonedEnabled] = useState<boolean>(false);
+  const [canUseOwnerVoice, setCanUseOwnerVoice] = useState<boolean>(false);
+
+  // Fetch /api/live-voices catalog & server capability flags
+  const fetchVoiceCatalog = useCallback(
+    async (opts?: { append?: boolean; pageToken?: string; silent?: boolean }) => {
+      if (!isAuthenticated) return;
+      const isAppend = Boolean(opts?.append && opts?.pageToken);
+      if (!opts?.silent) {
+        if (isAppend) {
+          setCatalogLoadingMore(true);
+        } else {
+          setCatalogLoading(true);
+        }
+      }
+      try {
+        const params = new URLSearchParams();
+        params.set('page_size', opts?.silent ? '12' : '36');
+        if (catalogSearch.trim()) params.set('search', catalogSearch.trim());
+        if (catalogGender) params.set('gender', catalogGender);
+        if (catalogLang) params.set('language_code', catalogLang);
+        if (isAppend && opts?.pageToken) params.set('page_token', opts.pageToken);
+
+        const res = await authFetch(`/api/live-voices?${params.toString()}`);
+        if (!res.ok) {
+          if (!opts?.silent) setCatalogUnavailable(true);
+          return;
+        }
+        const data = await res.json();
+        if (typeof data.tier3LiveClonedEnabled === 'boolean') {
+          setTier3LiveClonedEnabled(data.tier3LiveClonedEnabled);
+        }
+        if (typeof data.canUseOwnerVoice === 'boolean') {
+          setCanUseOwnerVoice(data.canUseOwnerVoice);
+        }
+        setCatalogUnavailable(Boolean(data.catalogUnavailable));
+        const incoming: LiveCatalogVoice[] = Array.isArray(data.voices) ? data.voices : [];
+        if (isAppend) {
+          setCatalogVoices((prev) => {
+            const seen = new Set(prev.map((v) => v.id));
+            return [...prev, ...incoming.filter((v) => !seen.has(v.id))];
+          });
+        } else if (!opts?.silent || incoming.length > 0) {
+          setCatalogVoices(incoming);
+        }
+        setCatalogNextToken(typeof data.nextPageToken === 'string' ? data.nextPageToken : undefined);
+      } catch {
+        if (!opts?.silent) setCatalogUnavailable(true);
+      } finally {
+        if (!opts?.silent) {
+          setCatalogLoading(false);
+          setCatalogLoadingMore(false);
+        }
+      }
+    },
+    [isAuthenticated, catalogSearch, catalogGender, catalogLang]
+  );
+
+  // Initial lightweight capability probe on authentication
+  useEffect(() => {
+    if (isAuthenticated) {
+      fetchVoiceCatalog({ silent: true });
+    }
+  }, [isAuthenticated]);
+
+  // Debounced catalog search when Catalog tab is open
+  useEffect(() => {
+    if (voiceSectionTab !== 'catalog' || !isAuthenticated) return;
+    const timer = setTimeout(() => {
+      fetchVoiceCatalog();
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [voiceSectionTab, isAuthenticated, catalogSearch, catalogGender, catalogLang, fetchVoiceCatalog]);
+
+  // Replicated / Custom voices: strictly hide owner's private voice_17raj9ewke3g from non-owners
   const clonedVoiceOptions = React.useMemo<VoiceProfile[]>(() => {
-    const customList = voices.filter((v) => v.isReplicatedVoice || v.isUserCustomVoice || v.id.startsWith('voice_'));
-    const hasShohrux = customList.some((v) => v.id === shokhrukhVoiceId || v.voiceId === shokhrukhVoiceId);
-    if (!hasShohrux) {
-      return [
-        {
-          id: shokhrukhVoiceId,
-          voiceId: shokhrukhVoiceId,
-          name: lang === 'ru' ? 'Шохрух (Клонированный голос)' : 'Shohrux (Klonlangan ovoz)',
-          gender: 'male',
-          baseVoice: 'Puck',
-          timbre: 'Samimiy va jonli',
-          tempo: '1.0x',
-          pitchLevel: "O'rta (Bariton)",
-          style: lang === 'ru'
-            ? 'Оригинальный клонированный тембр автора (Gemini Voice Replication)'
-            : 'Muallifning maxsus klonlangan shaxsiy ovozi (Gemini Voice Replication)',
-          customPersonaPrompt: 'Shaxsiy podkast va rieltor ohangi',
-          isUserCustomVoice: true,
-          isReplicatedVoice: true,
-        },
-        ...customList,
-      ];
+    const allowOwnerVoice = isAdmin || canUseOwnerVoice;
+    const customList = voices.filter((v) => {
+      const targetId = v.voiceId || v.id;
+      const isCustom =
+        v.isReplicatedVoice ||
+        v.isUserCustomVoice ||
+        targetId.startsWith('voice_') ||
+        targetId.startsWith('voicekey_');
+      if (!isCustom) return false;
+      if (targetId === OWNER_DEFAULT_CLONE_ID && !allowOwnerVoice) return false;
+      return true;
+    });
+
+    if (allowOwnerVoice) {
+      const hasOwnerVoice = customList.some(
+        (v) => v.id === shokhrukhVoiceId || v.voiceId === shokhrukhVoiceId
+      );
+      if (!hasOwnerVoice) {
+        return [
+          {
+            id: shokhrukhVoiceId,
+            voiceId: shokhrukhVoiceId,
+            name: lang === 'ru' ? 'Шохрух (Клонированный голос)' : 'Shohrux (Klonlangan ovoz)',
+            gender: 'male',
+            baseVoice: 'Puck',
+            timbre: 'Samimiy va jonli',
+            tempo: '1.0x',
+            pitchLevel: "O'rta (Bariton)",
+            style:
+              lang === 'ru'
+                ? 'Оригинальный клонированный тембр владельца'
+                : 'Muallifning maxsus klonlangan shaxsiy ovozi',
+            customPersonaPrompt: 'Shaxsiy podkast va rieltor ohangi',
+            isUserCustomVoice: true,
+            isReplicatedVoice: true,
+          },
+          ...customList,
+        ];
+      }
     }
     return customList;
-  }, [voices, shokhrukhVoiceId, lang]);
+  }, [voices, shokhrukhVoiceId, lang, isAdmin, canUseOwnerVoice]);
+
+  // Resolve active voice display metadata for LiveCallCard & WebSocket start payload
+  const selectedVoiceMeta = React.useMemo<{
+    label: string;
+    shortName: string;
+    voiceType: 'prebuilt' | 'replicated' | 'prompted';
+    gender: 'male' | 'female' | '';
+    isCustom: boolean;
+  }>(() => {
+    const curated = REALTIME_VOICES.find((v) => v.id.toLowerCase() === agentVoiceId.toLowerCase());
+    if (curated) {
+      const shortName =
+        selectedPersona === 'supertaxi_ivr' && curated.id === 'Aoede'
+          ? 'MADINA'
+          : curated.id === 'Aoede'
+          ? 'MALIKA'
+          : curated.id === 'Charon'
+          ? 'SHOHRUX'
+          : curated.id === 'Kore'
+          ? 'AZIZA'
+          : curated.id === 'Puck'
+          ? 'OTABEK'
+          : curated.id === 'Fenrir'
+          ? "ULUG'BEK"
+          : curated.id.toUpperCase();
+      return {
+        label: lang === 'ru' ? curated.nameRu : curated.nameUz,
+        shortName,
+        voiceType: 'prebuilt',
+        gender: curated.gender,
+        isCustom: false,
+      };
+    }
+
+    const cloned = clonedVoiceOptions.find((v) => (v.voiceId || v.id) === agentVoiceId || v.id === agentVoiceId);
+    if (cloned) {
+      return {
+        label: cloned.name,
+        shortName: cloned.name.split(' ')[0].toUpperCase(),
+        voiceType: cloned.voiceType === 'prompted' ? 'prompted' : 'replicated',
+        gender: cloned.gender === 'female' ? 'female' : 'male',
+        isCustom: true,
+      };
+    }
+
+    const catalog =
+      (selectedCatalogVoice && selectedCatalogVoice.id === agentVoiceId ? selectedCatalogVoice : null) ||
+      catalogVoices.find((v) => v.id === agentVoiceId);
+    if (catalog) {
+      const normalizedGender =
+        catalog.gender?.toLowerCase() === 'female'
+          ? 'female'
+          : catalog.gender?.toLowerCase() === 'male'
+          ? 'male'
+          : '';
+      return {
+        label: catalog.displayName,
+        shortName: catalog.displayName.split(' ')[0].toUpperCase(),
+        voiceType: 'prebuilt',
+        gender: normalizedGender,
+        isCustom: false,
+      };
+    }
+
+    const isCustomId = agentVoiceId.startsWith('voice_') || agentVoiceId.startsWith('voicekey_');
+    return {
+      label: agentVoiceId || 'Charon',
+      shortName: (agentVoiceId || 'OPERATOR').slice(0, 10).toUpperCase(),
+      voiceType: isCustomId ? 'replicated' : 'prebuilt',
+      gender: '',
+      isCustom: isCustomId,
+    };
+  }, [agentVoiceId, selectedPersona, lang, clonedVoiceOptions, selectedCatalogVoice, catalogVoices]);
 
   // Built-in instant voice preview (0 tokens, pre-saved)
   const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
@@ -287,6 +482,11 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
   useEffect(() => {
     callStatusRef.current = callStatus;
   }, [callStatus]);
+  useEffect(() => {
+    if (callStatus === 'idle') {
+      setActiveCallLang(lang);
+    }
+  }, [lang, callStatus]);
   const [callDuration, setCallDuration] = useState<number>(0);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [agentSpeaking, setAgentSpeaking] = useState<boolean>(false);
@@ -534,11 +734,12 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
     }
   }, [stopAllAudio]);
 
-  // Execute conversational turn (Streaming 24kHz PCM + 0.3s Backchannel Reaction)
+  // Execute conversational turn (Streaming 24kHz PCM + quick backchannel reaction)
   const executeNaturalTurn = useCallback(async (spokenText: string) => {
     if (!spokenText.trim() || isLoadingTurn) return;
 
     const turnStartMs = Date.now();
+    const callLang = activeCallLangRef.current;
     setIsLoadingTurn(true);
     setUserSpeaking(false);
 
@@ -547,7 +748,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
       id: `u-${Date.now()}`,
       sender: 'user',
       text: cleanSpoken,
-      timestamp: new Date().toLocaleTimeString(lang === 'ru' ? 'ru-RU' : 'uz-UZ', {
+      timestamp: new Date().toLocaleTimeString(callLang === 'ru' ? 'ru-RU' : 'uz-UZ', {
         hour: '2-digit',
         minute: '2-digit',
         second: '2-digit',
@@ -556,7 +757,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
 
     setTranscriptLines((prev) => [...prev, userLine]);
 
-    // Play cached 0.3s backchannel reaction ("Xo'p...", "Ha...") in Cloned Voice on alternate statement turns
+    // Play cached short backchannel reaction ("Xo'p...", "Ha...") in Cloned Voice on alternate statement turns
     const isDirectQuestion =
       cleanSpoken.includes('?') ||
       /\b(qancha|necha|qayerda|qanaqa|bormi|сколько|где|какой|какая|есть ли)\b/i.test(cleanSpoken);
@@ -570,7 +771,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
     if (shouldPlayQuickFiller) {
       try {
         const fillerIdx = fillerTurnCounterRef.current % 3;
-        const fillerUrl = `/api/agent/realtor-filler.wav?voice=${encodeURIComponent(agentVoiceId)}&lang=${lang}&idx=${fillerIdx}`;
+        const fillerUrl = `/api/agent/realtor-filler.wav?voice=${encodeURIComponent(agentVoiceId)}&lang=${callLang}&idx=${fillerIdx}`;
         fillerAudioElem = new Audio(fillerUrl);
         fillerAudioElem.volume = 0.9;
         fillerAudioElem.play().catch(() => {});
@@ -588,7 +789,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
           persona: selectedPersona,
           topic: callTopic,
           agentVoiceId: agentVoiceId,
-          language: lang,
+          language: callLang,
           stream: true,
           playedFillerAck: shouldPlayQuickFiller,
         }),
@@ -800,7 +1001,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
       recognitionRef.current = rec;
       rec.continuous = true;
       rec.interimResults = true;
-      rec.lang = lang === 'ru' ? 'ru-RU' : 'uz-UZ';
+      rec.lang = activeCallLangRef.current === 'ru' ? 'ru-RU' : 'uz-UZ';
 
       rec.onstart = () => {
         console.log('Customer microphone listening...');
@@ -933,9 +1134,12 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
     setUserSpeaking(false);
     setAudioLevel(0);
     setIsLoadingTurn(false);
+    setIsSwitchingLang(false);
+    setIsSessionReconnecting(false);
+    setInteractionStatus('IDLE');
   }, [stopAllAudio]);
 
-  // Start Call (Route by selected engine: Realtime API or Cloned Voice)
+  // Start Call (Unified Live-first engine with direct TTS fallback for non-Tier-3 cloned voices)
   const handleStartCall = async () => {
     if (
       !requireAuth(
@@ -978,14 +1182,18 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
       );
     }
 
-    // Mode 2: Personal Cloned Voice with Streaming Audio & Cached 0.3s Fillers
-    const startTurnBasedCall = async () => {
+    // Streaming TTS Mode (for custom cloned voices when Live replicated access is not enabled)
+    const startTurnBasedCall = async (quietNotice?: string) => {
       try {
+        const callLang = activeCallLangRef.current;
+        if (quietNotice) {
+          setApiKeyNotice(quietNotice);
+        }
         setLastTurnTimingMs(null);
         // Pre-warm short backchannel fillers in the background
         [0, 1].forEach((idx) => {
           fetch(
-            `/api/agent/realtor-filler.wav?voice=${encodeURIComponent(agentVoiceId)}&lang=${lang}&idx=${idx}`
+            `/api/agent/realtor-filler.wav?voice=${encodeURIComponent(agentVoiceId)}&lang=${callLang}&idx=${idx}`
           ).catch(() => {});
         });
         const res = await authFetch('/api/agent/start-call', {
@@ -995,13 +1203,15 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             persona: selectedPersona,
             topic: callTopic,
             agentVoiceId: agentVoiceId,
-            language: lang,
+            language: callLang,
           }),
         });
 
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
-          const errMsg = errData.error || (lang === 'uz' ? "Qo'ng'iroqni boshlashda xatolik yuz berdi" : "Не удалось начать звонок");
+          const errMsg =
+            errData.error ||
+            (lang === 'uz' ? "Qo'ng'iroqni boshlashda xatolik yuz berdi" : 'Не удалось начать звонок');
           throw new Error(errMsg);
         }
         const data = await res.json();
@@ -1020,11 +1230,11 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
           setCallErrorMessage(
             isAdmin
               ? lang === 'uz'
-                ? "Gemini API kaliti muddati tugagan. Qo'ng'iroq faqat eng so'nggi Gemini modeli bilan ishlashi uchun yangi kalit kiriting."
-                : "Срок действия Gemini API ключа истёк. Введите новый ключ для работы звонка через последнюю модель Gemini."
+                ? "API kaliti muddati tugagan. Qo'ng'iroq ishlashi uchun yangi kalit kiriting."
+                : 'Срок действия API ключа истёк. Введите новый ключ для работы звонка.'
               : lang === 'uz'
-                ? "AI ovozli server vaqtincha texnik xizmatda. Iltimos, birozdan so'ng urinib ko'ring."
-                : "Голосовой AI-сервер временно недоступен. Пожалуйста, попробуйте позже."
+              ? "AI ovozli server vaqtincha texnik xizmatda. Iltimos, birozdan so'ng urinib ko'ring."
+              : 'Голосовой AI-сервер временно недоступен. Пожалуйста, попробуйте позже.'
           );
           if (isAdmin) {
             window.dispatchEvent(new CustomEvent('open-api-key-modal'));
@@ -1037,7 +1247,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
 
         const greeting =
           data.greetingText ||
-          (lang === 'ru'
+          (callLang === 'ru'
             ? 'Алло, здравствуйте! Слушаю вас.'
             : "Alo, assalomu alaykum! Xush ko'rdik, eshitaman sizni?");
         setCurrentSubtitle(greeting);
@@ -1047,7 +1257,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             id: `a-${Date.now()}`,
             sender: 'agent',
             text: greeting,
-            timestamp: new Date().toLocaleTimeString(lang === 'ru' ? 'ru-RU' : 'uz-UZ', {
+            timestamp: new Date().toLocaleTimeString(callLang === 'ru' ? 'ru-RU' : 'uz-UZ', {
               hour: '2-digit',
               minute: '2-digit',
               second: '2-digit',
@@ -1066,11 +1276,11 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             setCallErrorMessage(
               isAdmin
                 ? lang === 'uz'
-                  ? "Gemini API kaliti muddati tugagan. Qo'ng'iroq uchun yangi kalit kiriting."
-                  : "Срок действия Gemini API ключа истёк. Введите новый ключ для звонка."
+                  ? "API kaliti muddati tugagan. Qo'ng'iroq uchun yangi kalit kiriting."
+                  : 'Срок действия API ключа истёк. Введите новый ключ для звонка.'
                 : lang === 'uz'
-                  ? "AI ovozli server vaqtincha texnik xizmatda. Iltimos, birozdan so'ng urinib ko'ring."
-                  : "Голосовой AI-сервер временно недоступен. Пожалуйста, попробуйте позже."
+                ? "AI ovozli server vaqtincha texnik xizmatda. Iltimos, birozdan so'ng urinib ko'ring."
+                : 'Голосовой AI-сервер временно недоступен. Пожалуйста, попробуйте позже.'
             );
             if (isAdmin) {
               window.dispatchEvent(new CustomEvent('open-api-key-modal'));
@@ -1093,27 +1303,33 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
         setCallErrorMessage(
           isExpired
             ? isAdmin
-              ? (lang === 'uz' ? "Gemini API kaliti muddati tugagan. [Kalitni yangilash] tugmasini bosing." : "Срок действия Gemini API ключа истёк. Нажмите [Обновить ключ].")
-              : (lang === 'uz' ? "AI ovozli server vaqtincha texnik xizmatda. Iltimos, administratorga xabar bering." : "Голосовой AI-сервер временно недоступен. Пожалуйста, обратитесь к администратору.")
-            : (err.message || 'Call start failed')
+              ? lang === 'uz'
+                ? "API kaliti muddati tugagan. [Kalitni yangilash] tugmasini bosing."
+                : 'Срок действия API ключа истёк. Нажмите [Обновить ключ].'
+              : lang === 'uz'
+              ? "AI ovozli server vaqtincha texnik xizmatda. Iltimos, administratorga xabar bering."
+              : 'Голосовой AI-сервер временно недоступен. Пожалуйста, обратитесь к администратору.'
+            : err.message || 'Call start failed'
         );
       }
     };
 
-    // Mode 1: Realtime API (Gemini 3.8 Live over WebSocket /api/live-call)
+    // Primary Engine: Live WebSocket (/api/live-call)
     const startLiveWebSocketCall = async () => {
       try {
+        const callLang = activeCallLangRef.current;
         const isSuperTaxiCall = selectedPersona === 'supertaxi_ivr';
         const isRealEstateCall = selectedPersona === 'tashkent_real_estate';
-        const effectiveVoice = isSuperTaxiCall
-          ? 'Aoede'
-          : agentVoiceId.startsWith('voice_')
-          ? 'Charon'
-          : agentVoiceId || 'Charon';
+        const effectiveVoice = agentVoiceId || (isSuperTaxiCall ? 'Aoede' : 'Charon');
         const isFemaleVoice =
+          selectedVoiceMeta.gender === 'female' ||
           effectiveVoice.toLowerCase() === 'aoede' ||
           effectiveVoice.toLowerCase() === 'kore' ||
           effectiveVoice.toLowerCase() === 'zephyr';
+        const usePrerecordedGreeting =
+          (isSuperTaxiCall && callLang === 'uz' && effectiveVoice.toLowerCase() === 'aoede') ||
+          (isRealEstateCall &&
+            (effectiveVoice.toLowerCase() === 'charon' || effectiveVoice.toLowerCase() === 'aoede'));
         taxiOrderConfirmedRef.current = false;
 
         if (isSuperTaxiCall) {
@@ -1124,7 +1340,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             estimatedCostUsd: '$0.0015',
             estimatedCostUzs: "20 so'm",
             status: 'listening',
-            timestamp: new Date().toLocaleTimeString('uz-UZ', {
+            timestamp: new Date().toLocaleTimeString(callLang === 'ru' ? 'ru-RU' : 'uz-UZ', {
               hour: '2-digit',
               minute: '2-digit',
               second: '2-digit',
@@ -1150,8 +1366,10 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
               persona: selectedPersona,
               topic: callTopic,
               voiceName: effectiveVoice,
-              language: isSuperTaxiCall ? 'uz' : lang,
-              skipInitialGreeting: isSuperTaxiCall || isRealEstateCall,
+              voiceType: selectedVoiceMeta.voiceType,
+              voiceGender: selectedVoiceMeta.gender,
+              language: callLang,
+              skipInitialGreeting: usePrerecordedGreeting,
             })
           );
         };
@@ -1160,9 +1378,65 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
           try {
             const msg = JSON.parse(event.data);
 
+            if (msg.type === 'useClonedTtsMode') {
+              try {
+                ws.onclose = null;
+                ws.onerror = null;
+                ws.onmessage = null;
+                ws.close();
+              } catch (e) {}
+              if (wsRef.current === ws) {
+                wsRef.current = null;
+              }
+              const notice =
+                lang === 'uz'
+                  ? "Shaxsiy ovoz oqimli TTS rejimida ulandi."
+                  : 'Персональный голос подключён в потоковом TTS-режиме.';
+              startTurnBasedCall(notice);
+              return;
+            }
+
+            if (msg.type === 'voiceNotice') {
+              setApiKeyNotice(
+                lang === 'uz'
+                  ? "Tanlangan shaxsiy ovozga ruxsat yo'q — standart operator ovozi ulandi."
+                  : 'Доступ к выбранному приватному голосу ограничен — подключён стандартный голос оператора.'
+              );
+              return;
+            }
+
+            if (msg.type === 'interactionStatus') {
+              setInteractionStatus(msg.status === 'IN_PROGRESS' ? 'IN_PROGRESS' : 'IDLE');
+              return;
+            }
+
+            if (msg.type === 'sessionReconnecting') {
+              setIsSessionReconnecting(true);
+              if (msg.reason === 'language_switch') {
+                setIsSwitchingLang(true);
+              }
+              return;
+            }
+
+            if (msg.type === 'sessionResumed') {
+              setIsSessionReconnecting(false);
+              return;
+            }
+
+            if (msg.type === 'languageSwitched') {
+              const nextLang: LiveCallLanguage = msg.language === 'ru' ? 'ru' : 'uz';
+              setActiveCallLang(nextLang);
+              activeCallLangRef.current = nextLang;
+              setIsSwitchingLang(false);
+              setIsSessionReconnecting(false);
+              return;
+            }
+
             if (msg.type === 'connected') {
               setCallStatus('connected');
               setCallDuration(0);
+              setIsSessionReconnecting(false);
+              setIsSwitchingLang(false);
               if (callTimerRef.current) clearInterval(callTimerRef.current);
               callTimerRef.current = setInterval(() => {
                 setCallDuration((prev) => prev + 1);
@@ -1174,25 +1448,25 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
               logGeneration(
                 'agent_call',
                 isSuperTaxiCall
-                  ? 'SuperTaksi IVR Live Call (0-Token WAV + gemini-3.8-live)'
+                  ? 'SuperTaksi IVR Live Call'
                   : isRealEstateCall
-                  ? 'Toshkent Rieltor Live Call (0-Token WAV + gemini-3.8-live)'
-                  : 'AI Live Call (gemini-3.8-live)',
+                  ? 'Toshkent Rieltor Live Call'
+                  : 'AI Live Call',
                 1
               ).catch(() => {});
 
-              // Play 0-Token Pre-Recorded WAV Greeting immediately on SuperTaxi or Realtor pickup
-              if (isSuperTaxiCall || isRealEstateCall) {
+              // Play 0-Token Pre-Recorded WAV Greeting when matching standard voice + language
+              if (usePrerecordedGreeting) {
                 const realtorAgentName = isFemaleVoice
-                  ? lang === 'ru'
+                  ? callLang === 'ru'
                     ? 'Малика'
                     : 'Malika'
-                  : lang === 'ru'
+                  : callLang === 'ru'
                   ? 'Шохрух'
                   : 'Shohrux';
                 const greetingText = isSuperTaxiCall
                   ? 'Assalomu alaykum, SuperTaksi! Eshitaman sizni.'
-                  : lang === 'ru'
+                  : callLang === 'ru'
                   ? `Здравствуйте, агентство недвижимости, ${realtorAgentName}. Слушаю вас.`
                   : `Assalomu alaykum, ko'chmas mulk agentligi, ${realtorAgentName}. Eshitaman.`;
 
@@ -1202,7 +1476,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                     id: `a-${Date.now()}`,
                     sender: 'agent',
                     text: greetingText,
-                    timestamp: new Date().toLocaleTimeString(lang === 'ru' ? 'ru-RU' : 'uz-UZ', {
+                    timestamp: new Date().toLocaleTimeString(callLang === 'ru' ? 'ru-RU' : 'uz-UZ', {
                       hour: '2-digit',
                       minute: '2-digit',
                       second: '2-digit',
@@ -1213,7 +1487,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                 try {
                   const greetingWavUrl = isSuperTaxiCall
                     ? '/api/agent/supertaxi-greeting.wav'
-                    : `/api/agent/realtor-greeting.wav?voice=${encodeURIComponent(effectiveVoice)}&lang=${lang}`;
+                    : `/api/agent/realtor-greeting.wav?voice=${encodeURIComponent(effectiveVoice)}&lang=${callLang}`;
                   const greetingAudio = new Audio(greetingWavUrl);
                   currentAudioElemRef.current = greetingAudio;
                   isGreetingPlayingRef.current = true;
@@ -1489,19 +1763,19 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
               if (isAdmin) {
                 setCallErrorMessage(
                   lang === 'uz'
-                    ? "Gemini API kaliti muddati tugagan. Realtime API (gemini-3.8-live) ishlashi uchun yangi kalit kiriting."
-                    : "Срок действия Gemini API ключа истёк. Введите новый ключ для работы Realtime API (gemini-3.8-live)."
+                    ? "API kaliti muddati tugagan. Jonli aloqa ishlashi uchun yangi kalit kiriting."
+                    : 'Срок действия API ключа истёк. Введите новый ключ для работы живого звонка.'
                 );
                 window.dispatchEvent(new CustomEvent('open-api-key-modal'));
               } else {
                 setCallErrorMessage(
                   lang === 'uz'
                     ? "AI ovozli server vaqtincha texnik xizmatda. Iltimos, birozdan so'ng urinib ko'ring yoki administratorga xabar bering."
-                    : "Сервис AI-звонков временно недоступен (требуется обновление серверного ключа администратором)."
+                    : 'Сервис AI-звонков временно недоступен (требуется обновление серверного ключа администратором).'
                 );
               }
             } else if (msg.type === 'error') {
-              setCallErrorMessage(msg.error || 'Gemini Live error');
+              setCallErrorMessage(msg.error || 'Live call error');
             } else if (msg.type === 'sessionClosed') {
               if (callStatusRef.current === 'calling') {
                 setCallStatus('idle');
@@ -1518,8 +1792,8 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             setCallStatus('idle');
             setCallErrorMessage(
               lang === 'uz'
-                ? "Realtime WebSocket ulanishida xatolik yuz berdi."
-                : "Ошибка подключения Realtime WebSocket."
+                ? "Jonli aloqa ulanishida xatolik yuz berdi."
+                : 'Ошибка подключения голосового соединения.'
             );
           }
         };
@@ -1536,16 +1810,48 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
       }
     };
 
-    // SuperTaxi IVR strictly uses Gemini 3.8 Live API
-    if (selectedPersona === 'supertaxi_ivr' || callMode === 'live') {
-      if (selectedPersona === 'supertaxi_ivr' && callMode !== 'live') {
-        setCallMode('live');
-      }
-      await startLiveWebSocketCall();
+    // Route custom voices directly to streaming TTS when Live replicated access is off (no trial-and-fail error)
+    const shouldRouteDirectlyToTts =
+      selectedVoiceMeta.isCustom &&
+      (!tier3LiveClonedEnabled || selectedVoiceMeta.voiceType === 'prompted');
+
+    if (shouldRouteDirectlyToTts) {
+      await startTurnBasedCall(
+        lang === 'uz'
+          ? 'Shaxsiy ovoz oqimli TTS rejimida ulandi.'
+          : 'Персональный голос подключён в потоковом TTS-режиме.'
+      );
     } else {
-      await startTurnBasedCall();
+      await startLiveWebSocketCall();
     }
   };
+
+  // Switch active call language (UZ <-> RU) before or during an active call
+  const handleSwitchCallLang = useCallback(
+    (nextLang: LiveCallLanguage) => {
+      if (nextLang === activeCallLangRef.current && !isSwitchingLang) return;
+      setActiveCallLang(nextLang);
+      activeCallLangRef.current = nextLang;
+
+      if (callStatusRef.current === 'connected') {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          stopAllAudio();
+          setIsSwitchingLang(true);
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'switchLanguage',
+              language: nextLang,
+              leadSnapshot: selectedPersona === 'tashkent_real_estate' ? reLeadCard : undefined,
+            })
+          );
+        } else if (recognitionRef.current) {
+          // Turn-based TTS mode: restart speech recognition with new language
+          restartListeningRef.current();
+        }
+      }
+    },
+    [isSwitchingLang, stopAllAudio, selectedPersona, reLeadCard]
+  );
 
   // End Call & Trigger AI CRM Summary
   const handleEndCall = () => {
@@ -1613,12 +1919,12 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
     if (!taxiOrderConfirmedRef.current) {
       stopAllAudio();
     }
-    if ((selectedPersona === 'supertaxi_ivr' || callMode === 'live') && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       const userLine: TranscriptLine = {
         id: `u-${Date.now()}`,
         sender: 'user',
         text: text.trim(),
-        timestamp: new Date().toLocaleTimeString(lang === 'ru' ? 'ru-RU' : 'uz-UZ', {
+        timestamp: new Date().toLocaleTimeString(activeCallLangRef.current === 'ru' ? 'ru-RU' : 'uz-UZ', {
           hour: '2-digit',
           minute: '2-digit',
           second: '2-digit',
@@ -1680,7 +1986,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
     content += `Mavzu: ${callTopic}\n`;
     content += `Persona: ${selectedPersona}\n`;
     content += `Ovoz: ${agentVoiceId}\n`;
-    content += `Dvigatel: Google Gemini 3.8 Flash & TTS (Neural Call)\n`;
+    content += `Dvigatel: OvozStudio Live Voice Engine\n`;
     content += `Sana: ${new Date().toLocaleString()}\n`;
     content += `Davomiyligi: ${formatTime(callDuration)}\n\n`;
     content += `==============================================\n\n`;
@@ -1710,18 +2016,18 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
     { titleUz: string; titleRu: string; descUz: string; descRu: string; badge: string; icon: any }
   > = {
     supertaxi_ivr: {
-      titleUz: '🚕 SuperTaksi IVR Dispetcheri (15–20s, O\'zbekcha)',
-      titleRu: '🚕 SuperTaksi IVR Оператор (15–20с, Узбекский)',
-      descUz: '0 tokenlik WAV salomlashuv + Gemini 3.8 Live API. Mijozdan manzil/mo\'ljalni qabul qiladi, haydovchi qo\'ng\'iroq qilishini aytib, avtomatik ravishda xayrlashadi (15-20s).',
-      descRu: '0-токен WAV приветствие + Gemini 3.8 Live API. Принимает адрес/ориентир на узбекском языке, назначает водителя и автоматически завершает звонок за 15-20 сек.',
-      badge: '15-20s IVR • 0 Token Salom',
+      titleUz: "🚕 SuperTaksi IVR Dispetcheri (UZ / RU)",
+      titleRu: '🚕 SuperTaksi IVR Оператор (UZ / RU)',
+      descUz: "Mijozdan manzil va mo'ljalni qabul qiladi, buyurtmani tasdiqlab haydovchini biriktiradi va qo'ng'iroqni avtomatik yakunlaydi.",
+      descRu: 'Принимает адрес и ориентир на узбекском или русском языке, оформляет заказ водителю и автоматически завершает звонок.',
+      badge: 'IVR • UZ / RU',
       icon: Navigation,
     },
     tashkent_real_estate: {
       titleUz: '🏢 Toshkent Rieltor-Eksperti (Shohrux / Malika)',
       titleRu: '🏢 Топ-Риелтор Ташкента (Шохрух / Малика)',
-      descUz: 'Toshkentda novostroyka, ikkilamchi bozor, ijara, narxlar, kadastr va investitsiyalar bo\'yicha jonli professional maslahatchi.',
-      descRu: 'Живой эксперт по недвижимости Ташкента: аренда, покупка, новостройки, районы, цены за м², кадастр и инвестиции.',
+      descUz: "Toshkentda novostroyka, ikkilamchi bozor, ijara, kadastr va investitsiyalar bo'yicha jonli professional maslahatchi.",
+      descRu: 'Живой эксперт по недвижимости Ташкента: аренда, покупка, новостройки, районы, кадастр и фиксация лида в CRM.',
       badge: 'Real Estate Elite',
       icon: Building2,
     },
@@ -1780,21 +2086,16 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
               <span className="px-2.5 py-0.5 rounded-full bg-[rgba(14,124,134,0.1)] text-[#0E7C86] text-[11px] font-mono tracking-wider font-semibold border border-[#0E7C86]/30 flex items-center gap-1 uppercase">
                 <Zap className="w-3 h-3 text-[#0E7C86]" />
                 {selectedPersona === 'supertaxi_ivr'
-                  ? '0-TOKEN WAV SALOMLASHUV + JONLI EFIR (15–20S)'
-                  : 'JONLI EFIR (LIVE) & SHAXSIY OVOZ'}
+                  ? 'IVR DISPETCHER • UZ / RU'
+                  : 'JONLI OVOZLI OPERATOR • UZ / RU'}
               </span>
-              {selectedPersona === 'supertaxi_ivr' && (
-                <span className="px-2.5 py-0.5 rounded-full bg-[#C98A12]/15 text-[#8F5F08] text-[11px] font-mono font-bold border border-[#C98A12]/35">
-                  1000 qo'ng'iroq = ~$1.54 (~19 800 so'm)
-                </span>
-              )}
             </div>
             <h2 className="font-serif text-2xl sm:text-3xl text-[#161511] tracking-tight">
               {selectedPersona === 'supertaxi_ivr' ? (
                 lang === 'uz' ? (
-                  <>🚕 SuperTaksi IVR <em className="italic text-[#0E7C86]">Ovozli Dispetcheri (15–20s)</em></>
+                  <>🚕 SuperTaksi IVR <em className="italic text-[#0E7C86]">Ovozli Dispetcheri</em></>
                 ) : (
-                  <>🚕 Голосовой IVR-Оператор <em className="italic text-[#0E7C86]">SuperTaksi (15–20 сек, Узбекский)</em></>
+                  <>🚕 Голосовой IVR-Оператор <em className="italic text-[#0E7C86]">SuperTaksi</em></>
                 )
               ) : lang === 'uz' ? (
                 <>Toshkent Ko'chmas Mulki & <em className="italic text-[#0E7C86]">Ovozli Agenti</em></>
@@ -1805,11 +2106,11 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             <p className="text-xs sm:text-sm text-[#5D594E] mt-1.5 max-w-2xl leading-relaxed">
               {selectedPersona === 'supertaxi_ivr'
                 ? lang === 'uz'
-                  ? "1) Go'shak ko'tarilishi bilan 0 tokenlik WAV salomlashuv («Assalomu alaykum, SuperTaksi! Eshitaman sizni.»). 2) Mijoz manzil/mo'ljalni aytadi (masalan: «Skverga»). 3) Operator: «Yaxshi, [manzil] ga buyurtma qabul qilindi, hozir haydovchimiz sizga qo'ng'iroq qiladi. Xayr, salomat bo'ling!» deb aytadi va qo'ng'iroq avtomatik uziladi."
-                  : '1) При поднятии трубки звучит WAV-приветствие за 0 токенов («Assalomu alaykum, SuperTaksi! Eshitaman sizni.»). 2) Клиент называет адрес/ориентир. 3) Оператор подтверждает заказ на чистом узбекском («Yaxshi, [manzil] ga buyurtma qabul qilindi, hozir haydovchimiz sizga qo\'ng\'iroq qiladi. Xayr, salomat bo\'ling!»), автоматически завершает вызов и создаёт карточку водителю.'
+                  ? "Mijoz manzil yoki mo'ljalni aytadi — dispetcher buyurtmani rasmiylashtiradi, haydovchi kartasini yaratadi va qo'ng'iroqni avtomatik yakunlaydi. Suhbat davomida UZ/RU tilini almashtirish mumkin."
+                  : 'Клиент называет адрес или ориентир — диспетчер оформляет заказ на узбекском или русском языке, формирует карточку водителю и автоматически завершает вызов.'
                 : lang === 'uz'
-                ? "Google Gemini 3.8 Live intellekti va neyron ovozlari orqali haqiqiy telefon muloqoti. Rasmiy tembrlar, jonli transkript va BANT lead kvalifikatsiyasi."
-                : 'Живой телефонный диалог через нейронные модели Google Gemini 3.8 Live. Официальные тембры, транскрипт и BANT квалификация лидов.'}
+                ? "Tabiiy ovozli telefon muloqoti: tanlangan tembr, jonli transkript, UZ/RU tilini almashtirish va avtomatik CRM lead-kartasi."
+                : 'Естественный голосовой диалог по телефону: выбор голоса из каталога, живой транскрипт, переключение языка UZ/RU и автоматическая фиксация лида в CRM.'}
             </p>
           </div>
 
@@ -1883,8 +2184,9 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                 type="button"
                 onClick={() => {
                   setSelectedPersona('supertaxi_ivr');
-                  setCallMode('live');
-                  setAgentVoiceId('Aoede');
+                  if (!selectedVoiceMeta.isCustom && !selectedCatalogVoice) {
+                    setAgentVoiceId('Aoede');
+                  }
                   setCallTopic("Assalomu alaykum, Skverga mashina yuboring (Amir Temur xiyoboni)");
                   setActiveTabSubView('agent');
                 }}
@@ -1894,13 +2196,13 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                     : 'bg-[#C98A12]/10 text-[#8F5F08] hover:bg-[#C98A12]/20 border border-[#C98A12]/30'
                 }`}
               >
-                <span>🚕 SuperTaksi IVR (15–20s, O'zbekcha)</span>
+                <span>🚕 SuperTaksi IVR (UZ / RU)</span>
               </button>
               <button
                 type="button"
                 onClick={() => {
                   setSelectedPersona('tashkent_real_estate');
-                  if (callMode === 'live') {
+                  if (!selectedVoiceMeta.isCustom && !selectedCatalogVoice) {
                     setAgentVoiceId('Charon');
                   }
                   setCallTopic("Toshkentda novostroyka, ikkilamchi bozor, ijara va narxlar");
@@ -2024,13 +2326,13 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             }}
             isAuthenticated={isAuthenticated}
             lang={lang}
-            agentVoiceName={
-              selectedPersona === 'supertaxi_ivr'
-                ? 'MADINA'
-                : agentVoiceId.toLowerCase() === 'aoede' || agentVoiceId.toLowerCase() === 'kore'
-                ? 'MALIKA'
-                : 'SHOHRUX'
-            }
+            activeCallLang={activeCallLang}
+            onSwitchCallLang={handleSwitchCallLang}
+            isSwitchingLang={isSwitchingLang}
+            isSessionReconnecting={isSessionReconnecting}
+            interactionStatus={interactionStatus}
+            agentVoiceName={selectedVoiceMeta.shortName}
+            selectedVoiceLabel={selectedVoiceMeta.label}
             onSendText={handleSendQuickPrompt}
             micWarning={micWarning}
             apiKeyNotice={apiKeyNotice}
@@ -2038,15 +2340,6 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
             onDismissNotice={() => {
               setApiKeyNotice(null);
               setCallErrorMessage(null);
-            }}
-            callMode={callMode}
-            onSelectCallMode={(mode) => {
-              setCallMode(mode);
-              if (mode === 'cloned') {
-                setAgentVoiceId(shokhrukhVoiceId);
-              } else if (agentVoiceId.startsWith('voice_')) {
-                setAgentVoiceId('Aoede');
-              }
             }}
             lastTurnTimingMs={lastTurnTimingMs}
           />
@@ -2880,11 +3173,12 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                         type="button"
                         onClick={() => {
                           setSelectedPersona(key);
-                          if (key === 'supertaxi_ivr') {
-                            setCallMode('live');
-                            setAgentVoiceId('Aoede');
-                          } else if (key === 'tashkent_real_estate' && callMode === 'live') {
-                            setAgentVoiceId('Charon');
+                          if (!selectedVoiceMeta.isCustom && !selectedCatalogVoice) {
+                            if (key === 'supertaxi_ivr') {
+                              setAgentVoiceId('Aoede');
+                            } else if (key === 'tashkent_real_estate') {
+                              setAgentVoiceId('Charon');
+                            }
                           }
                           const topics = PERSONA_TOPICS[key];
                           if (topics) {
@@ -2971,64 +3265,71 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                 </div>
               </div>
 
-              {/* STEP 3: Engine & Voice Selection */}
+              {/* STEP 3: Unified 3-Tier Voice Selector (Curated / 2000+ Catalog / Owner Clones) */}
               <div className="bg-white border border-[rgba(22,21,17,0.14)] rounded-[22px] p-5 sm:p-7 space-y-5 shadow-sm">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[rgba(22,21,17,0.08)] pb-4">
                   <div className="flex items-center gap-2">
-                    <span className="w-6 h-6 rounded-full bg-[rgba(14,124,134,0.1)] text-[#0E7C86] text-xs font-mono font-bold flex items-center justify-center">3</span>
+                    <span className="w-6 h-6 rounded-full bg-[rgba(14,124,134,0.1)] text-[#0E7C86] text-xs font-mono font-bold flex items-center justify-center">
+                      3
+                    </span>
                     <h3 className="font-serif text-lg sm:text-xl font-normal text-[#161511]">
-                      {lang === 'uz' ? "Dvigatel va Ovoz Tembrini Tanlang" : "Движок и Тембр Голоса"}
+                      {lang === 'uz' ? 'Operator Ovozi va Suhbat Tili' : 'Голос Оператора и Язык Звонка'}
                     </h3>
                   </div>
 
-                  {/* Engine Switcher: Live vs Personal Cloned Voice */}
-                  <div className="flex flex-wrap items-center gap-2 bg-[#F4F1EA] p-1 rounded-full border border-[rgba(22,21,17,0.12)]">
+                  {/* Segmented 3-Tier Voice Tabs */}
+                  <div className="flex flex-wrap items-center gap-1.5 bg-[#F4F1EA] p-1 rounded-xl border border-[rgba(22,21,17,0.12)]">
                     <button
                       type="button"
-                      onClick={() => {
-                        setCallMode('live');
-                        if (agentVoiceId.startsWith('voice_')) {
-                          setAgentVoiceId('Aoede');
-                        }
-                      }}
-                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
-                        callMode === 'live'
-                          ? 'bg-[#0E7C86] text-white shadow-xs'
+                      onClick={() => setVoiceSectionTab('curated')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
+                        voiceSectionTab === 'curated'
+                          ? 'bg-[#0E7C86] text-white shadow-2xs'
                           : 'text-[#5D594E] hover:text-[#161511]'
                       }`}
                     >
-                      <Zap className="w-3.5 h-3.5" />
-                      <span>{lang === 'uz' ? '⚡ Jonli Efir (Live · 0.3s)' : '⚡ Живой Эфир (Live · 0.3с)'}</span>
+                      <Headphones className="w-3.5 h-3.5" />
+                      <span>{lang === 'uz' ? 'Asosiy ovozlar' : 'Рекомендованные'}</span>
                     </button>
 
                     <button
                       type="button"
-                      onClick={() => {
-                        setCallMode('cloned');
-                        setAgentVoiceId(shokhrukhVoiceId);
-                      }}
-                      className={`px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
-                        callMode === 'cloned'
-                          ? 'bg-[#161511] text-[#F4F1EA] shadow-xs'
+                      onClick={() => setVoiceSectionTab('catalog')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
+                        voiceSectionTab === 'catalog'
+                          ? 'bg-[#0E7C86] text-white shadow-2xs'
                           : 'text-[#5D594E] hover:text-[#161511]'
                       }`}
                     >
-                      <Sparkles className="w-3.5 h-3.5 text-[#C98A12]" />
-                      <span>{lang === 'uz' ? '🎙️ Shaxsiy Ovoz (Shohrux)' : '🎙️ Личный Голос (Шохрух)'}</span>
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>{lang === 'uz' ? 'Katalog (2 000+)' : 'Каталог (2 000+)'}</span>
                     </button>
+
+                    {clonedVoiceOptions.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setVoiceSectionTab('cloned')}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
+                          voiceSectionTab === 'cloned'
+                            ? 'bg-[#161511] text-[#F4F1EA] shadow-2xs'
+                            : 'text-[#5D594E] hover:text-[#161511]'
+                        }`}
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-[#C98A12]" />
+                        <span>{lang === 'uz' ? 'Mening klonlarim' : 'Мои клоны'}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                {/* MODE 1: Gemini 3.8 Live Realtime API Official Voices Grid */}
-                {callMode === 'live' ? (
+                {/* TAB 1: Curated Recommended Voices */}
+                {voiceSectionTab === 'curated' && (
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between text-xs text-[#5D594E]">
-                      <p>
-                        {lang === 'uz'
-                          ? "⚡ Google Gemini 3.8 Live API (WebSocket) — 0.3 soniyada javob qaytaruvchi 5 ta rasmiy neyron ovoz (gapni bo'lish imkoniyati bilan):"
-                          : "⚡ Google Gemini 3.8 Live API (WebSocket) — ультрабыстрый живой эфир (~0.3 сек) с 5 официальными нейронными голосами Google и поддержкой перебивания:"}
-                      </p>
-                    </div>
+                    <p className="text-xs text-[#5D594E]">
+                      {lang === 'uz'
+                        ? "O'zbek va rus tillarida tabiiy telefon muloqoti uchun saralangan operator ovozlari:"
+                        : 'Отобранные голоса операторов для естественного телефонного диалога на узбекском и русском языках:'}
+                    </p>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                       {REALTIME_VOICES.map((v) => {
@@ -3037,7 +3338,10 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                         return (
                           <div
                             key={v.id}
-                            onClick={() => setAgentVoiceId(v.id)}
+                            onClick={() => {
+                              setSelectedCatalogVoice(null);
+                              setAgentVoiceId(v.id);
+                            }}
                             className={`p-4 rounded-xl border transition-all cursor-pointer relative flex flex-col justify-between ${
                               isSel
                                 ? 'bg-[rgba(14,124,134,0.08)] border-[#0E7C86] shadow-2xs ring-1 ring-[#0E7C86]'
@@ -3045,11 +3349,11 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                             }`}
                           >
                             <div className="space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <span className="font-bold text-sm text-[#161511] flex items-center gap-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold text-sm text-[#161511]">
                                   {lang === 'ru' ? v.nameRu : v.nameUz}
                                 </span>
-                                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-[rgba(14,124,134,0.1)] text-[#0E7C86] border border-[#0E7C86]/30">
+                                <span className="text-[10px] font-mono uppercase tracking-wide text-[#0E7C86] shrink-0">
                                   {lang === 'ru' ? v.badgeRu : v.badgeUz}
                                 </span>
                               </div>
@@ -3060,7 +3364,13 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
 
                             <div className="mt-3 pt-2.5 border-t border-[rgba(22,21,17,0.06)] flex items-center justify-between">
                               <span className="text-[10px] font-mono text-[#7D7A70]">
-                                {v.gender === 'male' ? (lang === 'uz' ? 'Erkak ovozi' : 'Мужской тембр') : (lang === 'uz' ? 'Ayol ovozi' : 'Женский тембр')}
+                                {v.gender === 'male'
+                                  ? lang === 'uz'
+                                    ? 'Erkak ovozi'
+                                    : 'Мужской тембр'
+                                  : lang === 'uz'
+                                  ? 'Ayol ovozi'
+                                  : 'Женский тембр'}
                               </span>
                               <button
                                 type="button"
@@ -3068,22 +3378,22 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                                   e.stopPropagation();
                                   toggleVoicePreview(v.id.toLowerCase());
                                 }}
-                                className={`px-2.5 py-1 rounded-full text-[11px] font-mono font-medium flex items-center gap-1 transition-all cursor-pointer ${
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-medium flex items-center gap-1 transition-all cursor-pointer ${
                                   isVoicePlaying
                                     ? 'bg-[#0E7C86] text-white'
                                     : 'bg-white border border-[rgba(22,21,17,0.14)] text-[#161511] hover:bg-[#ECE7DB]'
                                 }`}
-                                title={isVoicePlaying ? "To'xtatish" : "Ovozni tinglash"}
+                                title={isVoicePlaying ? "To'xtatish" : 'Ovozni tinglash'}
                               >
                                 {isVoicePlaying ? (
                                   <>
                                     <Square className="w-2.5 h-2.5 fill-current" />
-                                    <span>Pauza</span>
+                                    <span>{lang === 'ru' ? 'Пауза' : 'Pauza'}</span>
                                   </>
                                 ) : (
                                   <>
                                     <Play className="w-2.5 h-2.5 fill-current" />
-                                    <span>Tinglash</span>
+                                    <span>{lang === 'ru' ? 'Слушать' : 'Tinglash'}</span>
                                   </>
                                 )}
                               </button>
@@ -3093,21 +3403,173 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                       })}
                     </div>
                   </div>
-                ) : (
-                  /* MODE 2: Custom Cloned Voices (Shohrux & User Replicated Voices) */
+                )}
+
+                {/* TAB 2: 2,000+ Live Voice Catalog Search */}
+                {voiceSectionTab === 'catalog' && (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                      <div className="sm:col-span-6 relative">
+                        <Search className="w-4 h-4 text-[#7D7A70] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={catalogSearch}
+                          onChange={(e) => setCatalogSearch(e.target.value)}
+                          placeholder={
+                            lang === 'uz'
+                              ? "Ovoz nomi yoki tavsifi bo'yicha qidirish..."
+                              : 'Поиск по имени или характеру голоса...'
+                          }
+                          className="w-full bg-[#F4F1EA]/70 border border-[rgba(22,21,17,0.14)] rounded-xl pl-9 pr-3 py-2.5 text-xs text-[#161511] focus:outline-none focus:border-[#0E7C86]"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <select
+                          value={catalogLang}
+                          onChange={(e) => setCatalogLang(e.target.value as any)}
+                          className="w-full bg-[#F4F1EA]/70 border border-[rgba(22,21,17,0.14)] rounded-xl px-3 py-2.5 text-xs text-[#161511] focus:outline-none focus:border-[#0E7C86]"
+                        >
+                          <option value="">{lang === 'uz' ? 'Barcha tillar' : 'Все языки'}</option>
+                          <option value="uz">O'zbek (uz)</option>
+                          <option value="ru">Русский (ru)</option>
+                          <option value="en">English (en)</option>
+                          <option value="tr">Türkçe (tr)</option>
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <select
+                          value={catalogGender}
+                          onChange={(e) => setCatalogGender(e.target.value as any)}
+                          className="w-full bg-[#F4F1EA]/70 border border-[rgba(22,21,17,0.14)] rounded-xl px-3 py-2.5 text-xs text-[#161511] focus:outline-none focus:border-[#0E7C86]"
+                        >
+                          <option value="">{lang === 'uz' ? 'Barcha jinslar' : 'Любой пол'}</option>
+                          <option value="female">{lang === 'uz' ? 'Ayol ovozi' : 'Женский'}</option>
+                          <option value="male">{lang === 'uz' ? 'Erkak ovozi' : 'Мужской'}</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {!isAuthenticated ? (
+                      <div className="p-5 rounded-xl bg-[#F4F1EA]/60 border border-[rgba(22,21,17,0.1)] text-center text-xs text-[#5D594E]">
+                        {lang === 'uz'
+                          ? "Kengaytirilgan ovozlar katalogini ochish uchun tizimga kiring."
+                          : 'Войдите в аккаунт, чтобы искать голоса в расширенном каталоге.'}
+                      </div>
+                    ) : catalogLoading ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {[1, 2, 3, 4, 5, 6].map((n) => (
+                          <div
+                            key={n}
+                            className="p-4 rounded-xl bg-[#F4F1EA]/60 border border-[rgba(22,21,17,0.08)] space-y-2 animate-pulse"
+                          >
+                            <div className="h-4 w-28 bg-[rgba(22,21,17,0.1)] rounded" />
+                            <div className="h-3 w-full bg-[rgba(22,21,17,0.08)] rounded" />
+                            <div className="h-3 w-2/3 bg-[rgba(22,21,17,0.06)] rounded" />
+                          </div>
+                        ))}
+                      </div>
+                    ) : catalogUnavailable || catalogVoices.length === 0 ? (
+                      <div className="p-5 rounded-xl bg-[#F4F1EA]/60 border border-[rgba(22,21,17,0.1)] text-center space-y-1.5">
+                        <p className="text-xs font-semibold text-[#161511]">
+                          {catalogUnavailable
+                            ? lang === 'uz'
+                              ? "Katalog hozircha javob bermadi — «Asosiy ovozlar» bo'limidan foydalaning."
+                              : 'Каталог временно недоступен — выберите голос во вкладке «Рекомендованные».'
+                            : lang === 'uz'
+                            ? "Ushbu filtrlar bo'yicha ovoz topilmadi."
+                            : 'По заданным фильтрам голосов не найдено.'}
+                        </p>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[340px] overflow-y-auto pr-1">
+                          {catalogVoices.map((cv) => {
+                            const isSel = agentVoiceId === cv.id;
+                            return (
+                              <button
+                                key={cv.id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedCatalogVoice(cv);
+                                  setAgentVoiceId(cv.id);
+                                }}
+                                className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
+                                  isSel
+                                    ? 'bg-[rgba(14,124,134,0.08)] border-[#0E7C86] ring-1 ring-[#0E7C86]'
+                                    : 'bg-[#F4F1EA]/55 border-[rgba(22,21,17,0.1)] hover:border-[#161511]'
+                                }`}
+                              >
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-bold text-xs text-[#161511] truncate">
+                                      {cv.displayName}
+                                    </span>
+                                    <span className="text-[10px] font-mono text-[#0E7C86] uppercase shrink-0">
+                                      {[cv.languageCode, cv.gender].filter(Boolean).join(' · ') || 'VOICE'}
+                                    </span>
+                                  </div>
+                                  {cv.description && (
+                                    <p className="text-[11px] text-[#5D594E] line-clamp-2 leading-relaxed">
+                                      {cv.description}
+                                    </p>
+                                  )}
+                                </div>
+                                <div className="mt-2.5 pt-2 border-t border-[rgba(22,21,17,0.06)] flex items-center justify-between text-[10px] font-mono text-[#7D7A70]">
+                                  <span className="truncate max-w-[140px]">{cv.accent || cv.pitch || cv.id}</span>
+                                  <span className="text-[#0E7C86] font-semibold">
+                                    {isSel
+                                      ? lang === 'uz'
+                                        ? '✓ Tanlangan'
+                                        : '✓ Выбрано'
+                                      : lang === 'uz'
+                                      ? 'Tanlash'
+                                      : 'Выбрать'}
+                                  </span>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {catalogNextToken && (
+                          <div className="flex justify-center pt-1">
+                            <button
+                              type="button"
+                              disabled={catalogLoadingMore}
+                              onClick={() => fetchVoiceCatalog({ append: true, pageToken: catalogNextToken })}
+                              className="px-4 py-2 rounded-xl bg-[#F4F1EA] hover:bg-[#ECE7DB] border border-[rgba(22,21,17,0.14)] text-xs font-semibold text-[#161511] flex items-center gap-2 cursor-pointer disabled:opacity-60"
+                            >
+                              {catalogLoadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              <span>{lang === 'uz' ? "Ko'proq yuklash" : 'Загрузить ещё'}</span>
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* TAB 3: Owner / User Cloned Voices */}
+                {voiceSectionTab === 'cloned' && clonedVoiceOptions.length > 0 && (
                   <div className="space-y-3">
-                    <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-[#161511] flex items-start gap-2.5">
+                    <div className="p-3.5 rounded-xl bg-[#F4F1EA]/80 border border-[rgba(22,21,17,0.1)] text-xs text-[#161511] flex items-start gap-2.5">
                       <Sparkles className="w-4 h-4 text-[#C98A12] shrink-0 mt-0.5" />
                       <div>
                         <b className="font-semibold block">
                           {lang === 'uz'
-                            ? "Shaxsiy Ovoz Rejimi (Shohrux va Klonlangan Ovozlar)"
-                            : "Режим Личного Голоса (Шохрух и Клонированные Голоса)"}
+                            ? 'Shaxsiy klonlangan ovozlar'
+                            : 'Персональные клонированные голоса'}
                         </b>
                         <p className="text-[11px] text-[#5D594E] mt-0.5 leading-relaxed">
-                          {lang === 'uz'
-                            ? "Shaxsiy klonlangan ovozda (Shohrux yoki «Ovozlarim» bo'limida yaratilgan ovozlarda) oqimli (streaming) rejimda, 0% chet el aksentsiz suhbatlashish."
-                            : "Живой телефонный разговор вашим собственным клонированным голосом (голос Шохруха или голоса из раздела «Голоса») в потоковом режиме без иностранного акцента."}
+                          {tier3LiveClonedEnabled
+                            ? lang === 'uz'
+                              ? "Klonlangan ovozlar to'g'ridan-to'g'ri jonli rejimda ishlaydi (zarurat bo'lsa oqimli TTS rejimiga avtomatik o'tadi)."
+                              : 'Клонированные голоса работают напрямую в живом звонке с автоматическим резервным переходом в потоковый TTS.'
+                            : lang === 'uz'
+                            ? "Klonlangan ovozlar avtomatik ravishda oqimli TTS rejimida ulanadi — qo'ng'iroq xatosiz boshlanadi."
+                            : 'Клонированные голоса автоматически подключаются в потоковом TTS-режиме без задержек на переключение.'}
                         </p>
                       </div>
                     </div>
@@ -3119,7 +3581,10 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                         return (
                           <div
                             key={cv.id}
-                            onClick={() => setAgentVoiceId(targetId)}
+                            onClick={() => {
+                              setSelectedCatalogVoice(null);
+                              setAgentVoiceId(targetId);
+                            }}
                             className={`p-4 rounded-xl border transition-all cursor-pointer relative flex flex-col justify-between ${
                               isSel
                                 ? 'bg-[rgba(14,124,134,0.08)] border-[#0E7C86] shadow-2xs ring-1 ring-[#0E7C86]'
@@ -3128,11 +3593,9 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                           >
                             <div className="space-y-1.5">
                               <div className="flex items-center justify-between gap-2">
-                                <span className="font-bold text-sm text-[#161511] truncate">
-                                  {cv.name}
-                                </span>
-                                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-500/15 text-[#C98A12] border border-amber-500/30 shrink-0">
-                                  {lang === 'ru' ? 'Личный голос' : 'Shaxsiy ovoz'}
+                                <span className="font-bold text-sm text-[#161511] truncate">{cv.name}</span>
+                                <span className="text-[10px] font-mono uppercase text-[#C98A12] shrink-0">
+                                  {lang === 'ru' ? 'Личный' : 'Shaxsiy'}
                                 </span>
                               </div>
                               <p className="text-[11px] text-[#5D594E] line-clamp-2 leading-relaxed">
@@ -3142,7 +3605,13 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                             <div className="mt-3 pt-2.5 border-t border-[rgba(22,21,17,0.06)] flex items-center justify-between text-[10px] font-mono text-[#0E7C86]">
                               <span>ID: {targetId.slice(0, 14)}...</span>
                               <span className="font-bold">
-                                {isSel ? (lang === 'uz' ? '✓ Tanlangan' : '✓ Выбрано') : (lang === 'uz' ? 'Tanlash' : 'Выбрать')}
+                                {isSel
+                                  ? lang === 'uz'
+                                    ? '✓ Tanlangan'
+                                    : '✓ Выбрано'
+                                  : lang === 'uz'
+                                  ? 'Tanlash'
+                                  : 'Выбрать'}
                               </span>
                             </div>
                           </div>
@@ -3152,26 +3621,44 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                   </div>
                 )}
 
-                {/* Big Prominent Call Action Bar */}
+                {/* Unified Call Action Bar */}
                 <div className="pt-2 border-t border-[rgba(22,21,17,0.08)]">
                   <div className="p-5 rounded-2xl bg-[#F4F1EA]/80 border border-[rgba(22,21,17,0.12)] flex flex-col sm:flex-row items-center justify-between gap-4">
                     <div className="space-y-1 text-center sm:text-left">
-                      <div className="flex items-center justify-center sm:justify-start gap-2">
+                      <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2.5">
                         <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
                         <h4 className="text-base font-bold text-[#161511]">
-                          {callMode === 'live'
-                            ? (lang === 'uz' ? "Jonli Efir (Live) tayyor" : "Живой Эфир (Live) готов")
-                            : (lang === 'uz' ? "Shaxsiy Ovoz (Shohrux) tayyor" : "Личный Голос (Шохрух) готов")}
+                          {selectedVoiceMeta.label}
                         </h4>
+                        <div className="inline-flex items-center rounded-lg border border-[rgba(22,21,17,0.14)] bg-white p-0.5 text-[11px] font-mono">
+                          <button
+                            type="button"
+                            onClick={() => handleSwitchCallLang('uz')}
+                            className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+                              activeCallLang === 'uz'
+                                ? 'bg-[#0E7C86] text-white font-bold'
+                                : 'text-[#5D594E] hover:text-[#161511]'
+                            }`}
+                          >
+                            UZ
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSwitchCallLang('ru')}
+                            className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+                              activeCallLang === 'ru'
+                                ? 'bg-[#0E7C86] text-white font-bold'
+                                : 'text-[#5D594E] hover:text-[#161511]'
+                            }`}
+                          >
+                            RU
+                          </button>
+                        </div>
                       </div>
                       <p className="text-xs text-[#5D594E] leading-relaxed">
-                        {callMode === 'live'
-                          ? (lang === 'uz'
-                              ? "⚡ Jonli WebSocket orqali ~0.3s tezkor suhbat. Gapni bo'lish va tabiiy dialog."
-                              : "⚡ Прямое двустороннее соединение (~0.3 сек отклик) с естественным перебиванием.")
-                          : (lang === 'uz'
-                              ? "🎙️ Shaxsiy ovozda (Shohrux) 0.3s tezkor reaktsiya va oqimli javob."
-                              : "🎙️ Разговор вашим личным голосом (Шохрух) с мгновенной реакцией 0.3с и потоковым звуком.")}
+                        {lang === 'uz'
+                          ? "Jonli ovozli aloqa tayyor — suhbat davomida UZ/RU tilini almashtirish mumkin."
+                          : 'Голосовой оператор готов к звонку — язык диалога UZ/RU можно переключить в любой момент.'}
                       </p>
                     </div>
 
@@ -3182,9 +3669,7 @@ export const VoiceAgentTab: React.FC<VoiceAgentTabProps> = ({
                     >
                       <PhoneCall className="w-5 h-5 fill-current text-[#5CC8CF]" />
                       <span>
-                        {callMode === 'live'
-                          ? (lang === 'uz' ? "📞 Qo'ng'iroqni Boshlash (Jonli Live)" : "📞 Начать Звонок (Живой Live)")
-                          : (lang === 'uz' ? "📞 Qo'ng'iroqni Boshlash (Shaxsiy Ovoz)" : "📞 Начать Звонок (Личный Голос)")}
+                        {lang === 'uz' ? "Qo'ng'iroqni Boshlash" : 'Начать голосовой звонок'}
                       </span>
                     </button>
                   </div>
